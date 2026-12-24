@@ -1,2134 +1,659 @@
-// Solar Microgrid Management Game - Main JavaScript
+// The game: loop, input, camera, building, saving. Everything else hangs off window.Game.
 
-// Main game object
-const Game = {
-    canvas: null,
-    ctx: null,
-    width: 1200,  // Logical game width
-    height: 800,  // Logical game height
-    lastTime: 0,
-    isRunning: false,
-    gameState: null,
-    
-    // New systems
-    uiElements: [],
-    notificationSystem: null,
-    spriteManager: null,
-    particleSystem: null,
-    worldRenderer: null,
-    purchaseManager: null,
-    shopMenu: null,
-    dialog: null,
-    mouseX: 0,
-    mouseY: 0,
-    
-    // Camera and touch systems (new)
-    camera: null,
-    touchHandler: null,
-    dpr: 1, // Device pixel ratio
-    
-    // Placement system
-    placementMode: false,
-    placementItem: null,
-    placementValid: true,
-    placementX: 0,
-    placementY: 0,
-    gridSize: 40,
-    
-    // Victory state
-    victoryShown: false,
-    victoryOverlay: false,
-    victoryButton: null,
-    selectedFunFact: null,
-    
-    // Cheat system
-    keySequence: '',
-    keySequenceTimeout: null,
-    
-    // Fun facts about solar microgrids
-    funFacts: [
-        "Solar microgrids can reduce carbon emissions by up to 80% compared to traditional power sources.",
-        "A single solar panel can offset approximately 1 ton of CO2 over its 25-year lifespan.",
-        "Microgrids can operate independently during main grid outages, providing critical power resilience.",
-        "Battery storage in microgrids has decreased in cost by over 85% in the last decade.",
-        "Solar microgrids in developing regions have brought electricity to over 100 million people who previously had none."
-    ],
-    
-    // Pause/Play state
-    isPaused: false,
-    
-    // Device detection
-    isMobile: false,
-    isTouch: false,
-    orientation: 'landscape',
-    layoutMode: 'desktop', // 'desktop', 'tablet', 'mobile'
-    
-    // Mobile UI state
-    shopDrawerOpen: false,
-    selectionPanelOpen: false,
-    
-    // Entity selection and management
-    selectedEntity: null,
-    selectedEntityType: null, // 'solar', 'battery', 'household'
-    
-    // Research + shop tab state (right-pane folder tabs)
-    shopTab: 'shop',                      // 'shop' | 'research'
-    researchNodeButtons: [],
-    researchBranchHeaderYs: null,
-    shopTabRects: null,                    // { shop:{...}, research:{...} } derived each frame
-    
-    init() {
-        this.canvas = document.getElementById('gameCanvas');
-        this.ctx = this.canvas.getContext('2d');
-        
-        // Detect device type
-        this.detectDevice();
-        
-        // Set up High-DPI canvas
-        this.setupHighDPICanvas();
-        
-        // Initialize camera system
-        this.camera = new Camera(this.width, this.height);
-        
-        // Initialize game state
-        this.gameState = new GameState();
-        this.gameState.initialize();
-        
-        // Initialize new systems
-        this.initializeSystems();
-        
-        // Set up touch handler (for mobile pan/zoom)
-        this.setupTouchHandler();
-        
-        // Handle window resize
-        window.addEventListener('resize', () => this.handleResize());
-        
-        // Handle orientation change (iOS specific)
-        window.addEventListener('orientationchange', () => {
-            setTimeout(() => this.handleResize(), 100);
-        });
-        
-        // Handle mouse events (for desktop)
-        this.setupMouseEvents();
-        
-        // Start game loop
-        this.startGameLoop();
-        
-        // Show tutorial notification
-        this.showTutorial();
-    },
-    
-    setupHighDPICanvas() {
-        // Get device pixel ratio
-        this.dpr = window.devicePixelRatio || 1;
-        
-        // Get the container dimensions
-        const container = document.getElementById('gameContainer');
-        const containerWidth = container.clientWidth;
-        const containerHeight = container.clientHeight;
-        
-        // Calculate the display size (CSS pixels) - fit to container while maintaining aspect ratio
-        const aspectRatio = this.width / this.height;
-        let displayWidth, displayHeight;
-        
-        if (containerWidth / containerHeight > aspectRatio) {
-            // Container is wider - fit to height
-            displayHeight = containerHeight;
-            displayWidth = displayHeight * aspectRatio;
-        } else {
-            // Container is taller - fit to width
-            displayWidth = containerWidth;
-            displayHeight = displayWidth / aspectRatio;
-        }
-        
-        // Set display size (CSS pixels)
-        this.canvas.style.width = displayWidth + 'px';
-        this.canvas.style.height = displayHeight + 'px';
-        
-        // Set actual canvas resolution (physical pixels for high-DPI)
-        // Note: Setting canvas.width/height resets the context transform
-        this.canvas.width = this.width * this.dpr;
-        this.canvas.height = this.height * this.dpr;
-        
-        // Scale the context to match DPI
-        // (no need to reset transform first since setting canvas dimensions already resets it)
-        this.ctx.scale(this.dpr, this.dpr);
-        
-        // Update camera viewport
-        if (this.camera) {
-            this.camera.setViewport(this.width, this.height);
-            this.camera.dpr = this.dpr;
-        }
-        
-        console.log(`Canvas setup: ${this.width}x${this.height} logical, ${this.canvas.width}x${this.canvas.height} physical (DPR: ${this.dpr})`);
-    },
-    
-    setupTouchHandler() {
-        // Create touch handler with camera
-        this.touchHandler = new TouchHandler(this.canvas, this.camera);
-        
-        // Set up tap callback (treat as click)
-        // Note: onTap receives SCREEN coordinates (logical pixels), not world coordinates
-        // We need to handle UI clicks first (screen space) before world clicks
-        this.touchHandler.onTap = (screenX, screenY) => {
-            // First check UI elements (they're in screen space)
-            if (this.handleUIClick(screenX, screenY)) {
-                return;
-            }
-            
-            // Convert to world coordinates for game objects
-            const worldPos = this.camera.screenToWorld(screenX, screenY);
-            this.handleWorldClick(worldPos.x, worldPos.y);
-        };
-        
-        // Set up long press callback (show entity details)
-        // Also receives screen coordinates
-        this.touchHandler.onLongPress = (screenX, screenY) => {
-            if (!this.placementMode) {
-                const worldPos = this.camera.screenToWorld(screenX, screenY);
-                const entity = this.getEntityAtWorldPosition(worldPos.x, worldPos.y);
-                if (entity) {
-                    this.selectEntity(entity.item, entity.type);
-                }
-            }
-        };
-        
-        // Set up touch move callback for placement mode
-        this.touchHandler.onTouchMove = (screenX, screenY) => {
-            if (this.placementMode) {
-                const worldPos = this.camera.screenToWorld(screenX, screenY);
-                this.updatePlacementPreview(worldPos.x, worldPos.y);
-            }
-        };
-    },
-    
-    initializeSystems() {
-        // Initialize UI framework
-        this.notificationSystem = new NotificationSystem();
-        this.lastEventNotificationDay = -1;
-        
-        // Initialize visual systems
-        this.spriteManager = new SpriteManager();
-        this.particleSystem = new ParticleSystem();
-        this.worldRenderer = new WorldRenderer(
-            this.ctx,
-            this.gameState,
-            this.spriteManager,
-            this.particleSystem
-        );
-        
-        // Pass camera to world renderer
-        this.worldRenderer.camera = this.camera;
-        
-        // Initialize economic system
-        this.purchaseManager = new PurchaseManager(this.gameState);
-        
-        // Create HUD elements
-        this.createHUD();
-        
-        // Create shop menu based on device type
-        if (this.isMobile || this.isTouch) {
-            this.createMobileUI();
-        } else {
-            // Desktop shop menu - always visible, in the right pane
-            this.shopMenu = new ShopMenu(960, 210, 215, 400, this.purchaseManager);
-            this.shopMenu.visible = true;
-            this.uiElements.push(this.shopMenu);
-        }
-    },
-    
-    createMobileUI() {
-        // Create mobile shop drawer (slides from right)
-        this.mobileShopDrawer = new MobileDrawer(280, 800, 'right', 'SHOP');
-        
-        // Add shop content inside drawer
-        // X position is relative to drawer's open position (1200 - 280 = 920)
-        this.mobileShopContent = new MobileShopContent(
-            920 + 10,         // x position when drawer is open
-            60,               // y position (below title)
-            260,              // width
-            this.purchaseManager
-        );
-        this.mobileShopDrawer.addChild(this.mobileShopContent);
-        
-        // Create mobile selection bottom sheet
-        this.mobileSelectionSheet = new MobileBottomSheet(400, 250, 'Selected Entity');
-        this.mobileSelectionContent = new MobileSelectionContent(
-            (1200 - 400) / 2 + 10,  // Centered x + padding
-            800 - 250 + 50,         // At bottom sheet open position + padding for title
-            380,                    // Width
-            180                     // Height (reduced to fit)
-        );
-        this.mobileSelectionContent.setCallbacks(
-            () => this.upgradeSelectedEntity(),
-            () => this.deleteSelectedEntity(),
-            () => {
-                this.mobileSelectionSheet.close();
-                this.deselectEntity();
-            }
-        );
-        this.mobileSelectionSheet.addChild(this.mobileSelectionContent);
-        
-        // These are handled separately from uiElements for proper layering
-        this.mobileShopDrawer.visible = true;
-        this.mobileSelectionSheet.visible = true;
-    },
-    
-    createHUD() {
-        // Adjust positions based on device type
-        const isMobileLayout = this.isMobile || this.isTouch;
-        
-        // Energy bars - mobile: bottom-left; desktop: left pane, top-aligned with shop panel
-        const barX = 8;
-        const barY = isMobileLayout ? 640 : 210;  // Mobile: near bottom, Desktop: top-aligned with shop
-        const barWidth = isMobileLayout ? 180 : 210;
-        const barHeight = isMobileLayout ? 22 : 30;
-        const barSpacing = isMobileLayout ? 28 : 40;
-        
-        const generationBar = new EnergyBar(barX, barY, barWidth, barHeight, 50, 0, Theme.colors.green, 'Gen');
-        const storageBar = new EnergyBar(barX, barY + barSpacing, barWidth, barHeight, 100, 0, Theme.colors.darkBlue, 'Stor');
-        const consumptionBar = new EnergyBar(barX, barY + barSpacing * 2, barWidth, barHeight, 50, 0, Theme.colors.red, 'Use');
-        
-        this.uiElements.push(generationBar, storageBar, consumptionBar);
-        
-        // Time display button
-        const timeButton = new Button(20, 10, 220, 30, '', () => {}, { bgColor: 'transparent', borderColor: 'transparent', textColor: Theme.colors.textBright, textAlign: 'left', fontSize: '13px' });
-        this.uiElements.push(timeButton);
-        
-        // Pause/Play button
-        const pauseButton = new Button(230, 10, 100, 30, 'Pause', () => {
-            this.isPaused = !this.isPaused;
-            pauseButton.text = this.isPaused ? 'Play' : 'Pause';
-            this.notificationSystem.addNotification(this.isPaused ? 'Game paused' : 'Game resumed', 'info');
-        }, { 
-            bgColor: Theme.colors.green,
-            hoverBgColor: Theme.colors.greenDark,
-            activeBgColor: Theme.colors.greenDark,
-            borderColor: Theme.colors.greenDim,
-            textColor: Theme.colors.textBright,
-            fontSize: '14px'
-        });
-        this.uiElements.push(pauseButton);
-        
-        // Weather info
-        const weatherButton = new Button(20, 50, 220, 30, '', () => {}, { bgColor: 'transparent', borderColor: 'transparent', textColor: Theme.colors.textBright, textAlign: 'left', fontSize: '12px' });
-        this.uiElements.push(weatherButton);
-        
-        // Stats panel - left pane, below energy bars, same bottom as shop panel
-        const statsPanelX = isMobileLayout ? 210 : 8;
-        const statsPanelY = isMobileLayout ? 580 : 340;
-        const statsPanelWidth = isMobileLayout ? 280 : 212;
-        const statsPanelHeight = isMobileLayout ? 210 : 270;
-        const statsPanel = new Panel(statsPanelX, statsPanelY, statsPanelWidth, statsPanelHeight, 'Grid Statistics');
-        statsPanel.visible = true;
-        this.uiElements.push(statsPanel);
-        
-        // Goal panel - stays near top, shifted right so the restart button doesn't cover it
-        const goalWidth = isMobileLayout ? 400 : 380;
-        const goalHeight = isMobileLayout ? 80 : 110;
-        const goalX = isMobileLayout ? (this.width - goalWidth) / 2 : 450;  // right of the restart button
-        const goalY = isMobileLayout ? 50 : 10;
-        const goalPanel = new Panel(goalX, goalY, goalWidth, goalHeight, 'Current Goal');
-        this.uiElements.push(goalPanel);
-        
-        // Restart button (redo icon) - placed right of the help (?) button
-        // Opens a confirmation dialog at the top-center of the screen
-        const newGameButton = new Button(390, 10, 40, 30, '\u21ba', () => {
-            if (this.dialog) this.dialog.visible = false;
-            this.dialog = new Dialog(
-                430, 130, 340, 150,
-                'Are you sure you want to restart the simulation?',
-                [
-                    { text: 'Yes, restart', onClick: () => {
-                        this.dialog = null;
-                        this.resetGame();
-                        this.notificationSystem.addNotification('Simulation restarted!', 'success');
-                    }},
-                    { text: 'No, keep going', onClick: () => {
-                        this.dialog = null;
-                    }}
-                ]
-            );
-            this.dialog.visible = true;
-        }, { 
-            bgColor: Theme.colors.green,
-            hoverBgColor: Theme.colors.greenDark,
-            activeBgColor: Theme.colors.greenDark,
-            borderColor: Theme.colors.greenDim,
-            textColor: Theme.colors.textBright,
-            fontSize: '18px',
-            fontWeight: 'bold'
-        });
-        newGameButton.visible = !isMobileLayout;
-        this.uiElements.push(newGameButton);
-        
-        // Help button (?)
-        const helpButton = new Button(340, 10, 40, 30, '?', () => {
-            this.helpPanelVisible = !this.helpPanelVisible;
-        }, { 
-            bgColor: Theme.colors.green,
-            hoverBgColor: Theme.colors.greenDark,
-            activeBgColor: Theme.colors.greenDark,
-            borderColor: Theme.colors.greenDim,
-            textColor: Theme.colors.textBright,
-            fontSize: '18px',
-            fontWeight: 'bold'
-        });
-        this.uiElements.push(helpButton);
-        
-        // Research toggle button - right of the restart button
-        // Build research node buttons (rendered inside the right-pane Research tab)
-        this.buildResearchButtons();
-        
-        // Store references to frequently-updated HUD elements (avoid index drift)
-        this.timeButtonRef = timeButton;
-        this.weatherButtonRef = weatherButton;
-        this.generationBarRef = generationBar;
-        this.storageBarRef = storageBar;
-        this.consumptionBarRef = consumptionBar;
-        this.statsPanelRef = statsPanel;
-        this.goalPanelRef = goalPanel;
-        
-        // Help panel (hidden by default)
-        this.helpPanelVisible = false;
-        
-        // NotificationSystem width — right pane on desktop, wider on mobile
-        this.notificationSystem.notifWidth = (this.isMobile || this.isTouch) ? 380 : 212;
-        
-        // Mobile-specific: Cancel button for placement mode
-        if (this.isMobile || this.isTouch) {
-            this.cancelPlacementButton = new Button(
-                540, 740, 120, 50,
-                'CANCEL',
-                () => this.cancelPlacement(),
-                {
-                    bgColor: Theme.colors.red,
-                    hoverBgColor: Theme.colors.red,
-                    activeBgColor: Theme.colors.red,
-                    borderColor: Theme.colors.red,
-                    textColor: Theme.colors.textBright,
-                    fontSize: '16px'
-                }
-            );
-            this.cancelPlacementButton.visible = false;
-        }
-    },
-    
-    buildResearchButtons() {
-        if (!this.gameState || !this.gameState.research) return;
-        
-        this.researchNodeButtons = [];
-        this.researchBranchHeaderYs = {};
-        
-        const bp = this.researchPanelBounds();
-        let y = bp.y + 44;
-        
-        const branches = ['solar', 'storage', 'buildings'];
-        
-        for (const branch of branches) {
-            this.researchBranchHeaderYs[branch] = y;
-            y += 16;
-            
-            const branchNodes = this.gameState.research[branch];
-            branchNodes.forEach((node, nodeIndex) => {
-                const tierKey = 'tier' + (nodeIndex + 2);
-                const iconColor = (Theme.colors.tierColors && Theme.colors.tierColors[tierKey]) || Theme.colors.green;
-                
-                const btn = new Button(bp.x + 10, y, bp.width - 20, 26, `${node.name}  ${node.cost} RP`, () => {
-                    this.handleResearchClick(branch, node.id, node.cost);
-                }, {
-                    bgColor: Theme.rgba(iconColor, 0.25),
-                    hoverBgColor: Theme.rgba(iconColor, 0.4),
-                    activeBgColor: Theme.rgba(iconColor, 0.5),
-                    borderColor: iconColor,
-                    textColor: Theme.colors.textBright,
-                    fontSize: '9px'
-                });
-                
-                this.researchNodeButtons.push({ button: btn, branch, id: node.id, cost: node.cost });
-                y += 28;
-            });
-            
-            y += 8;
-        }
-    },
-    
-    researchPanelBounds() {
-        return { x: 960, y: 210, width: 215, height: 396 };
-    },
-    
-    handleResearchClick(branch, id, cost) {
-        if (!this.gameState) return;
-        
-        const node = this.gameState.getResearchNode(branch, id);
-        if (!node || node.unlocked) return;
-        
-        // Sequential gate: previous node must be unlocked
-        const branchNodes = this.gameState.research[branch];
-        const idx = branchNodes.indexOf(node);
-        if (idx > 0 && !branchNodes[idx - 1].unlocked) {
-            this.notificationSystem.addNotification('Research the previous tech first!', 'warning');
-            return;
-        }
-        
-        if (this.gameState.researchPoints < cost) {
-            this.notificationSystem.addNotification(`Need ${cost} RP to research!`, 'error');
-            return;
-        }
-        
-        this.gameState.researchPoints -= cost;
-        node.unlocked = true;
-        this.notificationSystem.addNotification(`${node.name} researched!`, 'success');
-    },
-    
-    setShopTab(tab) {
-        this.shopTab = tab;
-        if (this.shopMenu) {
-            this.shopMenu.visible = true; // shop stays; only its content changes
-        }
-    },
-    
-    renderResearchPanel() {
-        if (!this.gameState || !this.gameState.research) return;
-        
-        const bp = this.researchPanelBounds();
-        
-        // Research tab content: no separate panel bg (shop draws the panel), and no RP
-        // header (RP lives in the tab label). Just render branch labels + node buttons.
-        
-        // Branch labels + node state
-        const branches = ['solar', 'storage', 'buildings'];
-        const branchLabels = { solar: 'SOLAR', storage: 'STORAGE', buildings: 'BUILDINGS' };
-        
-        this.ctx.font = Theme.font(10);
-        this.ctx.textBaseline = 'top';
-        this.ctx.textAlign = 'left';
-        for (const branch of branches) {
-            const headerY = this.researchBranchHeaderYs[branch];
-            this.ctx.fillStyle = Theme.colors.textBright;
-            this.ctx.fillText(branchLabels[branch], bp.x + 12, headerY);
-        }
-        
-        // Render each node button. Unlock-gated: nodes whose prerequisite tier is
-        // not yet researched are grayed out / non-interactive.
-        this.researchNodeButtons.forEach(rbtn => {
-            const node = this.gameState.getResearchNode(rbtn.branch, rbtn.id);
-            if (!node) return;
-            if (node.unlocked) {
-                rbtn.button.setDisabled(true);
-            } else {
-                // Sequential gate: previous node in branch must be unlocked
-                const nodes = this.gameState.research[rbtn.branch];
-                const idx = nodes.indexOf(node);
-                const prereqMet = idx === 0 || nodes[idx - 1].unlocked;
-                rbtn.button.setDisabled(!prereqMet);
-                rbtn.button.style.textColor = prereqMet ? Theme.colors.textBright : Theme.colors.textDim;
-            }
-            rbtn.button.render(this.ctx);
-        });
-    },
+const SAVE_KEY = 'solar_microgrid_v2';
+const SETTINGS_KEY = 'solar_microgrid_settings';
+const HOURS_PER_SECOND = 0.5;   // at 1×; nights run at double speed
 
-    // Folder-tab bar for the right pane: SHOP $<money> | RESEARCH <n> RP
-    renderRightPaneTabs(ctx) {
-        const bp = this.researchPanelBounds(); // same x/w as the shop panel
-        const tabH = 30;
-        const half = (bp.width) / 2;
-        const money = this.gameState ? this.gameState.money.toFixed(0) : 0;
-        const rp = this.gameState ? Math.floor(this.gameState.researchPoints) : 0;
-
-        this.shopTabRects = {
-            shop: { x: bp.x, y: bp.y, width: half - 2, height: tabH },
-            research: { x: bp.x + half, y: bp.y, width: half - 2, height: tabH }
-        };
-
-        // Active tab is raised/lighter; inactive is recessed/darker
-        const tabs = [
-            { id: 'shop', label: `SHOP $${money}`, active: this.shopTab === 'shop' },
-            { id: 'research', label: `RESEARCH ${rp} RP`, active: this.shopTab === 'research' }
-        ];
-
-        tabs.forEach(tab => {
-            const r = this.shopTabRects[tab.id];
-            // Fill
-            ctx.fillStyle = tab.active ? Theme.colors.panelBgAlt : Theme.colors.panelBg;
-            ctx.fillRect(r.x, r.y, r.width, r.height);
-            // Bevel: active looks raised (lighter top), inactive recessed (darker)
-            ctx.fillStyle = tab.active ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.25)';
-            ctx.fillRect(r.x, r.y, r.width, 2);
-            ctx.fillRect(r.x, r.y, 2, r.height);
-            ctx.fillStyle = 'rgba(0,0,0,0.3)';
-            ctx.fillRect(r.x, r.y + r.height - 2, r.width, 2);
-            // Border
-            ctx.strokeStyle = tab.active ? Theme.colors.greenDim : Theme.colors.greenFaint;
-            ctx.lineWidth = 1.5;
-            ctx.strokeRect(r.x, r.y, r.width, r.height);
-            // Label
-            ctx.fillStyle = tab.active ? Theme.colors.textBright : Theme.colors.text;
-            ctx.font = Theme.font(10);
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(tab.label, r.x + r.width / 2, r.y + r.height / 2);
-        });
-
-        // A solid separator line under the active tab joins it to the content below
-        ctx.strokeStyle = Theme.colors.greenDim;
-        ctx.lineWidth = 1;
-        const activeRect = this.shopTabRects[this.shopTab];
-        ctx.beginPath();
-        ctx.moveTo(activeRect.x, activeRect.y + activeRect.height);
-        ctx.lineTo(activeRect.x + activeRect.width, activeRect.y + activeRect.height);
-        ctx.stroke();
-    },
-
-    // Returns true if the click hit a tab (and switches tabs)
-    handleRightPaneTabsClick(x, y) {
-        if (!this.shopTabRects) return false;
-        for (const id of ['shop', 'research']) {
-            const r = this.shopTabRects[id];
-            if (r && x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height) {
-                if (this.shopTab !== id) this.setShopTab(id);
-                return true;
-            }
-        }
-        return false;
-    },
-    
-    // Device detection
-    detectDevice() {
-        this.isTouch = ('ontouchstart' in window) || 
-                       (navigator.maxTouchPoints > 0) ||
-                       (navigator.msMaxTouchPoints > 0);
-        
-        const width = window.innerWidth;
-        const height = window.innerHeight;
-        
-        this.isMobile = this.isTouch && (width <= 1024 || height <= 768);
-        this.orientation = width > height ? 'landscape' : 'portrait';
-        
-        // Set layout mode
-        if (this.isMobile && this.orientation === 'portrait') {
-            this.layoutMode = 'mobile';
-        } else if (width <= 1024) {
-            this.layoutMode = 'tablet';
-        } else {
-            this.layoutMode = 'desktop';
-        }
-        
-        console.log(`Device: ${this.layoutMode}, Touch: ${this.isTouch}, Mobile: ${this.isMobile}`);
-    },
-    
-    setupMouseEvents() {
-        // Mouse click - convert to world coordinates
-        this.canvas.addEventListener('click', (e) => {
-            const rect = this.canvas.getBoundingClientRect();
-            // Convert from CSS pixels to logical pixels
-            const scaleX = this.width / rect.width;
-            const scaleY = this.height / rect.height;
-            
-            const screenX = (e.clientX - rect.left) * scaleX;
-            const screenY = (e.clientY - rect.top) * scaleY;
-            
-            // First check UI elements (they're in screen space)
-            if (this.handleUIClick(screenX, screenY)) {
-                return;
-            }
-            
-            // Convert to world coordinates for game objects
-            const worldPos = this.camera.screenToWorld(screenX, screenY);
-            this.handleWorldClick(worldPos.x, worldPos.y);
-        });
-        
-        this.canvas.addEventListener('mousemove', (e) => {
-            const rect = this.canvas.getBoundingClientRect();
-            const scaleX = this.width / rect.width;
-            const scaleY = this.height / rect.height;
-            
-            this.mouseX = (e.clientX - rect.left) * scaleX;
-            this.mouseY = (e.clientY - rect.top) * scaleY;
-            
-            // In placement mode, calculate snapped world coordinates
-            if (this.placementMode) {
-                const worldPos = this.camera.screenToWorld(this.mouseX, this.mouseY);
-                this.updatePlacementPreview(worldPos.x, worldPos.y);
-            }
-
-            // Update UI hover states
-            this.uiElements.forEach(element => {
-                if (element.handleMouseMove) {
-                    element.handleMouseMove(this.mouseX, this.mouseY);
-                }
-            });
-        });
-        
-        // Right click to cancel placement
-        this.canvas.addEventListener('contextmenu', (e) => {
-            if (this.placementMode) {
-                e.preventDefault();
-                this.cancelPlacement();
-            }
-        });
-        
-        // Keyboard shortcuts
-        window.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape' && this.placementMode) {
-                this.cancelPlacement();
-            }
-            
-            if ((e.key === 'Delete' || e.key === 'Backspace') && this.selectedEntity) {
-                this.deleteSelectedEntity();
-            }
-            
-            if ((e.key === 'u' || e.key === 'U') && this.selectedEntity) {
-                this.upgradeSelectedEntity();
-            }
-            
-            // Cheat key sequence detection
-            this.handleCheatKeySequence(e.key);
-        });
-
-        // Mouse down/up for button states
-        this.canvas.addEventListener('mousedown', (e) => {
-            const rect = this.canvas.getBoundingClientRect();
-            const scaleX = this.width / rect.width;
-            const scaleY = this.height / rect.height;
-            
-            const x = (e.clientX - rect.left) * scaleX;
-            const y = (e.clientY - rect.top) * scaleY;
-            
-            this.uiElements.forEach(element => {
-                if (element.handleMouseDown) {
-                    element.handleMouseDown(x, y);
-                }
-            });
-        });
-        
-        this.canvas.addEventListener('mouseup', (e) => {
-            const rect = this.canvas.getBoundingClientRect();
-            const scaleX = this.width / rect.width;
-            const scaleY = this.height / rect.height;
-            
-            const x = (e.clientX - rect.left) * scaleX;
-            const y = (e.clientY - rect.top) * scaleY;
-            
-            this.uiElements.forEach(element => {
-                if (element.handleMouseUp) {
-                    element.handleMouseUp(x, y);
-                }
-            });
-        });
-    },
-    
-    // Handle UI element clicks (screen space)
-    handleUIClick(screenX, screenY) {
-        // Handle help panel close button
-        if (this.helpPanelVisible && this.helpCloseButton) {
-            if (this.isPointInRect(screenX, screenY, this.helpCloseButton)) {
-                this.helpPanelVisible = false;
-                return true;
-            }
-            return true; // Block all clicks when help panel is shown
-        }
-        
-        // Handle right-pane folder tabs (SHOP / RESEARCH)
-        if (this.handleRightPaneTabsClick(screenX, screenY)) {
-            return true;
-        }
-        
-        // Handle victory overlay button
-        if (this.victoryOverlay && this.victoryButton) {
-            if (this.isPointInRect(screenX, screenY, this.victoryButton)) {
-                this.victoryOverlay = false;
-                this.resetGame();
-                this.notificationSystem.addNotification('New game started!', 'success');
-                return true;
-            }
-            return true; // Block all clicks when victory overlay is shown
-        }
-        
-        // Handle dialog
-        if (this.dialog && this.dialog.visible) {
-            if (this.dialog.handleClick(screenX, screenY)) return true;
-        }
-        
-        // Handle mobile UI elements first (they're on top)
-        if (this.isMobile || this.isTouch) {
-            // Handle mobile shop drawer
-            if (this.mobileShopDrawer && this.mobileShopDrawer.handleClick(screenX, screenY)) {
-                return true;
-            }
-            
-            // Handle mobile selection sheet
-            if (this.mobileSelectionSheet && this.selectedEntity) {
-                if (this.mobileSelectionSheet.handleClick(screenX, screenY)) {
-                    return true;
-                }
-                // Also check selection content buttons
-                if (this.mobileSelectionContent && this.mobileSelectionContent.handleClick(screenX, screenY)) {
-                    return true;
-                }
-            }
-        }
-        
-        // Handle cancel button in placement mode
-        if (this.placementMode && this.cancelPlacementButton && this.cancelPlacementButton.visible) {
-            if (this.cancelPlacementButton.contains(screenX, screenY)) {
-                this.cancelPlacement();
-                return true;
-            }
-        }
-        
-        // Handle selection panel buttons (desktop only)
-        if (this.selectedEntity && !(this.isMobile || this.isTouch)) {
-            if (this.upgradeButton && this.isPointInRect(screenX, screenY, this.upgradeButton)) {
-                this.upgradeSelectedEntity();
-                return true;
-            }
-            if (this.deleteButton && this.isPointInRect(screenX, screenY, this.deleteButton)) {
-                this.deleteSelectedEntity();
-                return true;
-            }
-        }
-        
-        // Handle research node buttons (Research tab)
-        if (this.shopTab === 'research' && this.researchNodeButtons) {
-            for (const rbtn of this.researchNodeButtons) {
-                if (!rbtn.button.disabled && rbtn.button.handleClick(screenX, screenY)) {
-                    return true;
-                }
-            }
-            // Block clicks over the panel body (but not the toggle button outside it)
-            const bp = this.researchPanelBounds();
-            if (this.isPointInRect(screenX, screenY, { x: bp.x, y: bp.y, width: bp.width, height: bp.height })) {
-                return true;
-            }
-        }
-        
-        // Handle UI elements (reverse order for z-index)
-        for (let i = this.uiElements.length - 1; i >= 0; i--) {
-            const element = this.uiElements[i];
-            if (element.handleClick && element.handleClick(screenX, screenY)) {
-                return true;
-            }
-        }
-        
-        return false;
-    },
-    
-    // Handle world clicks (world space coordinates)
-    handleWorldClick(worldX, worldY) {
-        // Handle placement mode
-        if (this.placementMode) {
-            this.handlePlacement(worldX, worldY);
-            return;
-        }
-        
-        // Handle entity selection
-        const entity = this.getEntityAtWorldPosition(worldX, worldY);
-        if (entity) {
-            this.selectEntity(entity.item, entity.type);
-        } else {
-            this.deselectEntity();
-        }
-    },
-    
-    // Update placement preview position (world coordinates)
-    updatePlacementPreview(worldX, worldY) {
-        const offsetX = this.worldRenderer ? this.worldRenderer.offsetX : 50;
-        const offsetY = this.worldRenderer ? this.worldRenderer.offsetY : 100;
-        const playWidth = this.worldRenderer ? this.worldRenderer.playWidth : 600;
-        const playHeight = this.worldRenderer ? this.worldRenderer.playHeight : 400;
-        
-        // Snap to grid in world space
-        const rawX = worldX - offsetX;
-        const rawY = worldY - offsetY;
-        
-        this.placementX = offsetX + Math.round(rawX / this.gridSize) * this.gridSize;
-        this.placementY = offsetY + Math.round(rawY / this.gridSize) * this.gridSize;
-        
-        // Check validity — allow the outermost gridlines inside the green boundary
-        const minX = offsetX;
-        const maxX = offsetX + Math.floor(playWidth / this.gridSize) * this.gridSize;
-        const minY = offsetY;
-        const maxY = offsetY + Math.floor(playHeight / this.gridSize) * this.gridSize;
-        
-        let inBounds = (this.placementX >= minX && this.placementX <= maxX && 
-                       this.placementY >= minY && this.placementY <= maxY);
-        
-        if (inBounds) {
-            const gameX = this.placementX - offsetX;
-            const gameY = this.placementY - offsetY;
-            const collision = this.checkCollision(gameX, gameY);
-            this.placementValid = !collision;
-        } else {
-            this.placementValid = false;
-        }
-    },
-    
-    // Get entity at world position
-    getEntityAtWorldPosition(worldX, worldY) {
-        const offsetX = this.worldRenderer ? this.worldRenderer.offsetX : 50;
-        const offsetY = this.worldRenderer ? this.worldRenderer.offsetY : 100;
-        
-        // Convert to game coordinates
-        const gameX = worldX - offsetX;
-        const gameY = worldY - offsetY;
-        
-        // Hit radius - larger on mobile
-        const hitRadius = (this.isMobile || this.isTouch) ? 60 : 50;
-        
-        // Check solar panels
-        for (let panel of this.gameState.solarPanels) {
-            const dx = panel.x - gameX;
-            const dy = panel.y - gameY;
-            if (Math.sqrt(dx*dx + dy*dy) < hitRadius) {
-                return { item: panel, type: 'solar' };
-            }
-        }
-        
-        // Check batteries
-        for (let battery of this.gameState.batteries) {
-            const dx = battery.x - gameX;
-            const dy = battery.y - gameY;
-            if (Math.sqrt(dx*dx + dy*dy) < hitRadius) {
-                return { item: battery, type: 'battery' };
-            }
-        }
-        
-        // Check households
-        for (let household of this.gameState.households) {
-            const dx = household.x - gameX;
-            const dy = household.y - gameY;
-            if (Math.sqrt(dx*dx + dy*dy) < hitRadius) {
-                return { item: household, type: 'household' };
-            }
-        }
-        
-        return null;
-    },
-    
-    handleCheatKeySequence(key) {
-        // Only track lowercase letters
-        if (key.length === 1 && key.match(/[a-z]/i)) {
-            this.keySequence += key.toLowerCase();
-            
-            // Clear timeout if exists
-            if (this.keySequenceTimeout) {
-                clearTimeout(this.keySequenceTimeout);
-            }
-            
-            // Reset sequence after 2 seconds of inactivity
-            this.keySequenceTimeout = setTimeout(() => {
-                this.keySequence = '';
-            }, 2000);
-            
-            // Check for cheat code "mmm"
-            if (this.keySequence.endsWith('mmm')) {
-                this.activateCheat();
-                this.keySequence = ''; // Reset after activation
-            }
-            
-            // Limit sequence length to prevent memory issues
-            if (this.keySequence.length > 10) {
-                this.keySequence = this.keySequence.slice(-10);
-            }
-        }
-    },
-    
-    activateCheat() {
-        if (!this.gameState) return;
-        
-        // Add $50,000 to balance
-        this.gameState.money += 50000;
-        
-        // Set all batteries to 100% charge
-        this.gameState.batteries.forEach(battery => {
-            battery.charge = battery.capacity;
-        });
-        
-        // Update aggregate storage display
-        this.gameState.energy.storage = this.gameState.batteries.reduce((sum, b) => sum + b.charge, 0);
-        
-        // Show notification
-        if (this.notificationSystem) {
-            this.notificationSystem.addNotification('Cheat activated! +$50,000 and batteries at 100%', 'success');
-        }
-    },
-    
-    showTutorial() {
-        // Don't show blocking dialog - just add a subtle notification
-        this.notificationSystem.addNotification('Welcome! Buy equipment from the shop to power your first buildings.', 'info');
-    },
-    
-    // Placement System Methods
-    startPlacement(equipment) {
-        // Reject research-locked items before deducting money / entering placement
-        if (this.gameState.isEquipmentLocked && this.gameState.isEquipmentLocked(equipment)) {
-            this.notificationSystem.addNotification('Research required to unlock this item!', 'error');
-            return;
-        }
-
-        // Check if player can afford it before entering placement mode
-        if (!this.purchaseManager.canAfford(equipment.cost)) {
-            this.notificationSystem.addNotification(`Not enough money! Need $${equipment.cost}!`, 'error');
-            return;
-        }
-        
-        // Deduct money immediately when entering placement mode
-        this.gameState.money -= equipment.cost;
-        
-        this.placementMode = true;
-        this.placementItem = equipment;
-        this.placementValid = true;
-        
-        // Disable camera panning during placement on mobile
-        if (this.touchHandler) {
-            this.touchHandler.panningDisabled = true;
-        }
-        
-        if (this.shopMenu && (this.isMobile || this.isTouch)) {
-            this.shopMenu.visible = false;
-        }
-        
-        // Show cancel button on mobile
-        if ((this.isMobile || this.isTouch) && this.cancelPlacementButton) {
-            this.cancelPlacementButton.visible = true;
-        }
-        
-        // Show instruction notification on mobile
-        if (this.isMobile || this.isTouch) {
-            this.notificationSystem.addNotification('Drag to position, lift to place. Tap CANCEL to abort!', 'info');
-        }
-    },
-    
-    cancelPlacement() {
-        if (!this.placementMode) return;
-        
-        // Refund the money if item wasn't placed yet
-        if (this.placementItem) {
-            this.gameState.money += this.placementItem.cost;
-            this.notificationSystem.addNotification(`Placement cancelled. Refunded $${this.placementItem.cost}!`, 'info');
-        }
-        
-        this.placementMode = false;
-        this.placementItem = null;
-        
-        // Re-enable camera panning
-        if (this.touchHandler) {
-            this.touchHandler.panningDisabled = false;
-        }
-        
-        // Hide cancel button
-        if (this.cancelPlacementButton) {
-            this.cancelPlacementButton.visible = false;
-        }
-        
-        if (this.shopMenu) {
-            this.shopMenu.visible = true;
-        }
-    },
-    
-    checkCollision(x, y) {
-        if (!this.gameState) return false;
-        
-        // Define a safe radius for collision (slightly less than grid size to allow adjacent placement)
-        const radius = 25; 
-        
-        const checkItem = (item) => {
-            const dx = item.x - x;
-            const dy = item.y - y;
-            return Math.sqrt(dx*dx + dy*dy) < radius;
-        };
-
-        return this.gameState.solarPanels.some(checkItem) ||
-               this.gameState.batteries.some(checkItem) ||
-               this.gameState.households.some(checkItem);
-    },
-
-    isPointInRect(x, y, rect) {
-        return x >= rect.x && x <= rect.x + rect.width &&
-               y >= rect.y && y <= rect.y + rect.height;
-    },
-    
-    selectEntity(entity, type) {
-        this.selectedEntity = entity;
-        this.selectedEntityType = type;
-        
-        // Close shop menu when selecting entity (desktop shop stays open)
-        if (this.shopMenu && (this.isMobile || this.isTouch)) {
-            this.shopMenu.visible = false;
-        }
-        
-        // Close mobile shop drawer when selecting entity
-        if (this.mobileShopDrawer && this.mobileShopDrawer.isOpen) {
-            this.mobileShopDrawer.close();
-        }
-    },
-    
-    deselectEntity() {
-        this.selectedEntity = null;
-        this.selectedEntityType = null;
-    },
-    
-    deleteSelectedEntity() {
-        if (!this.selectedEntity || !this.selectedEntityType) return;
-        
-        const gs = this.gameState;
-        let deleted = false;
-        let refund = 0;
-        
-        // Calculate 50% refund based on entity's cost
-        if (this.selectedEntity.cost) {
-            refund = Math.floor(this.selectedEntity.cost * 0.5);
-        }
-        
-        switch (this.selectedEntityType) {
-            case 'solar':
-                const solarIndex = gs.solarPanels.indexOf(this.selectedEntity);
-                if (solarIndex > -1) {
-                    gs.solarPanels.splice(solarIndex, 1);
-                    deleted = true;
-                }
-                break;
-            case 'battery':
-                const batteryIndex = gs.batteries.indexOf(this.selectedEntity);
-                if (batteryIndex > -1) {
-                    gs.batteries.splice(batteryIndex, 1);
-                    deleted = true;
-                }
-                break;
-            case 'household':
-                const householdIndex = gs.households.indexOf(this.selectedEntity);
-                if (householdIndex > -1) {
-                    gs.households.splice(householdIndex, 1);
-                    deleted = true;
-                }
-                break;
-        }
-        
-        if (deleted) {
-            // Add refund to player's money
-            if (refund > 0) {
-                gs.money += refund;
-                this.notificationSystem.addNotification(`Sold ${this.selectedEntityType} for $${refund}!`, 'success');
-            } else {
-                this.notificationSystem.addNotification(`Deleted ${this.selectedEntityType}!`, 'success');
-            }
-            this.deselectEntity();
-        }
-    },
-    
-    upgradeSelectedEntity() {
-        if (!this.selectedEntity || !this.selectedEntityType) return;
-        
-        // Tier upgrade mapping and costs (balanced: 2x capacity = 1.85x price)
-        // Tier4 is premium/elite tier with special abilities
-        const tierOrder = ['tier1', 'tier2', 'tier3', 'tier4'];
-        const equipmentCosts = {
-            solar: { tier1: 500, tier2: 925, tier3: 1390, tier4: 2500 },
-            battery: { tier1: 400, tier2: 740, tier3: 1480, tier4: 3000 }
-        };
-        const equipmentStats = {
-            solar: {
-                tier1: { capacity: 5, efficiency: 0.85 },
-                tier2: { capacity: 10, efficiency: 0.90 },
-                tier3: { capacity: 15, efficiency: 0.95 },
-                tier4: { capacity: 25, efficiency: 0.98 }  // Elite Solar Array - WEATHERPROOF
-            },
-            battery: {
-                tier1: { capacity: 10, efficiency: 0.90 },
-                tier2: { capacity: 20, efficiency: 0.92 },
-                tier3: { capacity: 40, efficiency: 0.95 },
-                tier4: { capacity: 80, efficiency: 0.98 }  // Elite Power Core - SELF-HEALING
-            }
-        };
-        
-        // Get current tier
-        const currentTier = this.selectedEntity.tier || 'tier1';
-        const currentTierIndex = tierOrder.indexOf(currentTier);
-        
-        // Check if already at max tier
-        if (currentTierIndex >= tierOrder.length - 1) {
-            this.notificationSystem.addNotification('Already at max tier!', 'warning');
-            return;
-        }
-        
-        // Households cannot be upgraded
-        if (this.selectedEntityType === 'household') {
-            this.notificationSystem.addNotification('Households cannot be upgraded!', 'warning');
-            return;
-        }
-        
-        const nextTier = tierOrder[currentTierIndex + 1];
-        const costs = equipmentCosts[this.selectedEntityType];
-        
-        if (!costs) {
-            this.notificationSystem.addNotification('Cannot upgrade this item!', 'error');
-            return;
-        }
-        
-        // Research gate: upgrading into tiers 2-4 requires the matching research node
-        const researchBranch = this.selectedEntityType === 'solar' ? 'solar'
-            : this.selectedEntityType === 'battery' ? 'storage' : 'buildings';
-        const requiredNodeId = this.gameState.nodeIdFor(this.selectedEntityType, nextTier);
-        if (requiredNodeId && !this.gameState.isResearchUnlocked(researchBranch, requiredNodeId)) {
-            this.notificationSystem.addNotification('Research required to unlock this item!', 'error');
-            return;
-        }
-        
-        // Calculate upgrade cost as difference between tiers
-        const currentCost = costs[currentTier];
-        const nextCost = costs[nextTier];
-        const upgradeCost = nextCost - currentCost;
-        
-        if (this.gameState.money < upgradeCost) {
-            this.notificationSystem.addNotification(`Need $${upgradeCost} to upgrade!`, 'error');
-            return;
-        }
-        
-        // Apply the upgrade
-        const stats = equipmentStats[this.selectedEntityType][nextTier];
-        this.selectedEntity.tier = nextTier;
-        this.selectedEntity.capacity = stats.capacity;
-        this.selectedEntity.efficiency = stats.efficiency;
-        
-        // For batteries, scale charge proportionally to new capacity
-        if (this.selectedEntityType === 'battery') {
-            const oldCapacity = equipmentStats.battery[currentTier].capacity;
-            const chargeRatio = this.selectedEntity.charge / oldCapacity;
-            this.selectedEntity.charge = stats.capacity * chargeRatio;
-        }
-        
-        this.gameState.money -= upgradeCost;
-        
-        // Special message for tier4 upgrades
-        let upgradeMessage = `Upgraded to ${nextTier.replace('tier', 'Tier ')} for $${upgradeCost}!`;
-        if (nextTier === 'tier4') {
-            if (this.selectedEntityType === 'solar') {
-                upgradeMessage = `Elite Solar Array unlocked! WEATHERPROOF ability active. Cost: $${upgradeCost}`;
-            } else if (this.selectedEntityType === 'battery') {
-                upgradeMessage = `Elite Power Core unlocked! SELF-HEALING ability active. Cost: $${upgradeCost}`;
-            }
-        }
-        
-        this.notificationSystem.addNotification(upgradeMessage, 'success');
-    },
-    
-    handlePlacement(worldX, worldY) {
-        if (!this.placementMode || !this.placementItem) return;
-        
-        // Use the pre-calculated snapped placement coordinates
-        if (!this.placementValid) {
-            this.notificationSystem.addNotification("Invalid placement location!", 'warning');
-            return;
-        }
-
-        const minX = this.worldRenderer ? this.worldRenderer.offsetX : 50;
-        const minY = this.worldRenderer ? this.worldRenderer.offsetY : 100;
-        
-        // Convert snapped world coordinates to game coordinates
-        const gameX = this.placementX - minX;
-        const gameY = this.placementY - minY;
-
-        // Add equipment directly (money already deducted in startPlacement)
-        this.purchaseManager.addEquipment(this.placementItem, gameX, gameY);
-        
-        this.notificationSystem.addNotification(`Placed ${this.placementItem.name}!`, 'success');
-        
-        // Exit placement mode
-        this.placementMode = false;
-        this.placementItem = null;
-        
-        // Re-enable camera panning
-        if (this.touchHandler) {
-            this.touchHandler.panningDisabled = false;
-        }
-        
-        // Hide cancel button
-        if (this.cancelPlacementButton) {
-            this.cancelPlacementButton.visible = false;
-        }
-        
-        // Show shop menu (desktop only)
-        if (this.shopMenu) {
-            this.shopMenu.visible = true;
-        }
-    },
-
-    handleResize() {
-        // Re-detect device
-        this.detectDevice();
-        
-        // Re-setup high-DPI canvas
-        this.setupHighDPICanvas();
-        
-        // Update camera viewport
-        if (this.camera) {
-            this.camera.setViewport(this.width, this.height);
-        }
-    },
-    
-    startGameLoop() {
-        this.isRunning = true;
-        this.lastTime = performance.now();
-        this.gameLoop(this.lastTime);
-    },
-    
-    gameLoop(currentTime) {
-        if (!this.isRunning) return;
-        
-        const deltaTime = (currentTime - this.lastTime) / 1000;
-        this.lastTime = currentTime;
-        
-        this.update(deltaTime, currentTime);
-        this.render();
-        
-        requestAnimationFrame((time) => this.gameLoop(time));
-    },
-    
-    update(deltaTime, currentTime) {
-        // Update camera (smooth pan/zoom animations)
-        if (this.camera) {
-            this.camera.update();
-        }
-        
-        // Don't update game state if paused
-        if (this.gameState && this.gameState.initialized && !this.isPaused) {
-            const prevMoney = this.gameState.money;
-            this.gameState.update(deltaTime);
-            // Coin popups when money increased (income earned)
-            const gained = this.gameState.money - prevMoney;
-            if (gained > 0 && this.worldRenderer && this.worldRenderer.addIncomeEffects) {
-                this.worldRenderer.addIncomeEffects(gained);
-            }
-        }
-
-        // Update systems - only update particles when not paused
-        if (!this.isPaused) {
-            this.particleSystem.update(deltaTime);
-        }
-        if (this.worldRenderer && this.worldRenderer.updateFloatTexts) {
-            this.worldRenderer.updateFloatTexts(deltaTime);
-        }
-        this.notificationSystem.update(currentTime);
-
-        // Update shop menu affordability (desktop)
-        if (this.shopMenu && this.shopMenu.updateAffordability) {
-            this.shopMenu.updateAffordability();
-        }
-        
-        // Update mobile shop content affordability
-        if (this.mobileShopContent && this.mobileShopContent.updateAffordability) {
-            this.mobileShopContent.updateAffordability();
-        }
-        
-        // Update mobile selection content
-        if (this.mobileSelectionContent && this.selectedEntity) {
-            this.mobileSelectionContent.setEntity(this.selectedEntity, this.selectedEntityType);
-        }
-
-        if (this.dialog && this.dialog.visible) {
-            this.dialog.update(currentTime);
-        }
-
-        // Check for goal completion and show victory overlay
-        if (this.gameState && this.gameState.gameWon && !this.victoryOverlay) {
-            this.victoryOverlay = true;
-            this.selectedFunFact = this.funFacts[Math.floor(Math.random() * this.funFacts.length)];
-            this.isPaused = true;
-            this.victoryShown = true;
-        }
-    },
-    
-    resetGame() {
-        // Cancel any active placement
-        if (this.placementMode) {
-            this.cancelPlacement();
-        }
-        
-        // Deselect any selected entity
-        this.deselectEntity();
-        
-        // Create a fresh game state
-        this.gameState = new GameState();
-        this.gameState.initialize();
-        
-        // Reset victory state
-        this.victoryShown = false;
-        
-        // Re-initialize purchase manager with new game state
-        this.purchaseManager = new PurchaseManager(this.gameState);
-        
-        // Re-initialize world renderer with new game state
-        this.worldRenderer = new WorldRenderer(
-            this.ctx,
-            this.gameState,
-            this.spriteManager,
-            this.particleSystem
-        );
-        
-        // Pass camera to world renderer
-        this.worldRenderer.camera = this.camera;
-        
-        // Recreate shop menu based on device type
-        if (this.isMobile || this.isTouch) {
-            // Update mobile shop content with new purchase manager
-            if (this.mobileShopContent) {
-                this.mobileShopContent.purchaseManager = this.purchaseManager;
-                this.mobileShopContent.setupUI();  // Recreate buttons
-            }
-            // Close mobile drawer
-            if (this.mobileShopDrawer) {
-                this.mobileShopDrawer.close();
-            }
-            // Close mobile selection sheet
-            if (this.mobileSelectionSheet) {
-                this.mobileSelectionSheet.close();
-            }
-        } else {
-            // Desktop: Clear shop menu reference and recreate
-            const oldShopMenu = this.shopMenu;
-            const shopWasVisible = oldShopMenu ? oldShopMenu.visible : false;
-            
-            // Remove old shop menu from UI elements
-            const shopIndex = this.uiElements.indexOf(oldShopMenu);
-            if (shopIndex > -1) {
-                this.uiElements.splice(shopIndex, 1);
-            }
-            
-            // Create new shop menu
-            this.shopMenu = new ShopMenu(960, 210, 215, 400, this.purchaseManager);
-            this.shopMenu.visible = shopWasVisible;
-            this.uiElements.push(this.shopMenu);
-        }
-        
-        // Clear notifications
-        this.notificationSystem.notifications = [];
-    },
-    
-    render() {
-        // Reset context transform for high-DPI
-        this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-        
-        // Clear canvas with background (dark CRT green — world sits on dark theme)
-        this.ctx.fillStyle = Theme.colors.bgBase;
-        this.ctx.fillRect(0, 0, this.width, this.height);
-        
-        // Apply camera transform for world rendering
-        if (this.camera) {
-            this.camera.applyTransform(this.ctx);
-        }
-        
-        // Draw grid and world - pass paused state to control particle emission
-        this.worldRenderer.render(this.isPaused);
-        
-        // Render placement preview (in world space)
-        if (this.placementMode && this.placementItem) {
-            this.renderPlacementPreview();
-        }
-        
-        // Render entity selection indicator (in world space)
-        if (this.selectedEntity && this.selectedEntityType) {
-            this.renderEntityHighlight();
-        }
-        
-        // Restore camera transform before drawing UI
-        if (this.camera) {
-            this.camera.restoreTransform(this.ctx);
-        }
-        
-        // --- Screen-space UI rendering below ---
-        
-        // Render UI elements
-        this.uiElements.forEach(element => element.render(this.ctx));
-        
-        // Render game state (text content on top of UI)
-        this.renderGameState();
-        
-        // Render dialog
-        if (this.dialog && this.dialog.visible) {
-            this.dialog.render(this.ctx);
-        }
-        
-        // Render mobile cancel button during placement
-        if (this.placementMode && this.cancelPlacementButton && this.cancelPlacementButton.visible) {
-            this.cancelPlacementButton.render(this.ctx);
-        }
-        
-        // Render entity selection UI panel (screen space) - desktop only
-        if (this.selectedEntity && this.selectedEntityType && !(this.isMobile || this.isTouch)) {
-            this.renderSelectionUI();
-        }
-
-        // Render notifications - top-right corner, in the right pane (outside play area)
-        const notifX = (this.isMobile || this.isTouch) ? 12 : 968;
-        const notifY = 10;
-        this.notificationSystem.render(this.ctx, notifX, notifY);
-        
-        // Render mobile UI elements (on top of regular UI)
-        if (this.isMobile || this.isTouch) {
-            // Render mobile shop drawer
-            if (this.mobileShopDrawer) {
-                this.mobileShopDrawer.render(this.ctx);
-            }
-            
-            // Render mobile selection sheet when entity is selected
-            if (this.mobileSelectionSheet && this.selectedEntity) {
-                if (!this.mobileSelectionSheet.isOpen) {
-                    this.mobileSelectionSheet.open();
-                }
-                this.mobileSelectionSheet.render(this.ctx);
-            } else if (this.mobileSelectionSheet && !this.selectedEntity) {
-                if (this.mobileSelectionSheet.isOpen) {
-                    this.mobileSelectionSheet.close();
-                }
-                this.mobileSelectionSheet.render(this.ctx);  // Render to animate close
-            }
-        }
-        
-        // Render victory overlay (on top of everything)
-        if (this.victoryOverlay) {
-            this.renderVictoryOverlay();
-        }
-        
-        // Render help panel (on top of everything except victory)
-        if (this.helpPanelVisible) {
-            this.renderHelpPanel();
-        }
-        
-        // Render right-pane folder tabs + tab content (shop or research)
-        this.renderRightPaneTabs(this.ctx);
-        if (this.shopTab === 'research' && this.researchNodeButtons && this.researchNodeButtons.length) {
-            this.renderResearchPanel();
-        } else if (this.shopTab === 'shop' && this.shopMenu && this.shopMenu.visible) {
-            // shopMenu renders via the uiElements loop; no extra call needed
-        }
-        
-        // Debug: Show zoom level on mobile
-        if (this.isMobile && this.camera) {
-            this.ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
-            this.ctx.font = '12px monospace';
-            this.ctx.textAlign = 'right';
-            this.ctx.fillText(`Zoom: ${(this.camera.zoom * 100).toFixed(0)}%`, this.width - 10, this.height - 10);
-        }
-    },
-    
-    // Render highlight around selected entity (in world space)
-    renderEntityHighlight() {
-        const offsetX = this.worldRenderer ? this.worldRenderer.offsetX : 50;
-        const offsetY = this.worldRenderer ? this.worldRenderer.offsetY : 100;
-        const entityX = offsetX + this.selectedEntity.x;
-        const entityY = offsetY + this.selectedEntity.y;
-        
-        this.ctx.strokeStyle = '#FFD700'; // Gold color
-        this.ctx.lineWidth = 3;
-        this.ctx.beginPath();
-        this.ctx.arc(entityX + 25, entityY + 25, 35, 0, Math.PI * 2);
-        this.ctx.stroke();
-    },
-    
-    renderGameState() {
-        if (!this.gameState) return;
-        
-        const gs = this.gameState;
-        
-        // Update time button with day/night indicator
-        const timeButton = this.timeButtonRef || this.uiElements[3];
-        if (timeButton) {
-            const hour = Math.floor(gs.time % 24);
-            const day = Math.floor(gs.time / 24);
-            const isDaytime = (hour >= 6 && hour <= 18);
-            const timeIcon = isDaytime ? '☀️' : '🌙';
-            timeButton.text = `${timeIcon} Day ${day} - ${hour.toString().padStart(2, '0')}:00`;
-        }
-        
-        // Update weather button
-        const weatherButton = this.weatherButtonRef || this.uiElements[5];
-        if (weatherButton) {
-            const cloudPercent = (gs.weather.cloudCover * 100).toFixed(0);
-            const intensityPercent = (gs.getSolarIntensity() * 100).toFixed(0);
-            weatherButton.text = `Weather: ${cloudPercent}% clouds, ${intensityPercent}% sun`;
-        }
-        
-        // Update energy bars with dynamic max values
-        if (gs.energy) {
-            const generationBar = this.generationBarRef || this.uiElements[0];
-            const storageBar = this.storageBarRef || this.uiElements[1];
-            const consumptionBar = this.consumptionBarRef || this.uiElements[2];
-            
-            if (generationBar) {
-                // Update max based on total solar capacity
-                const totalGenCap = gs.solarPanels.reduce((sum, p) => sum + p.capacity, 0);
-                generationBar.maxValue = Math.max(totalGenCap, 10);
-                
-                generationBar.setValue(gs.energy.generation);
-            }
-            if (storageBar) {
-                // Update max based on total battery capacity
-                const totalStorageCap = gs.batteries.reduce((sum, b) => sum + b.capacity, 0);
-                storageBar.maxValue = Math.max(totalStorageCap, 10);
-                // Use aggregate battery charge instead of just energy.storage
-                const totalCharge = gs.batteries.reduce((sum, b) => sum + b.charge, 0);
-                
-                storageBar.setValue(totalCharge);
-            }
-            if (consumptionBar) {
-                // Update max based on total household consumption
-                const totalConsumptionCap = gs.households.reduce((sum, h) => sum + h.baseLoad + h.variableLoad, 0);
-                consumptionBar.maxValue = Math.max(totalConsumptionCap, 10);
-                consumptionBar.setValue(gs.energy.consumption);
-            }
-        }
-        
-        // Update stats panel
-        const statsPanel = this.statsPanelRef || this.uiElements[6];
-        if (statsPanel && statsPanel.visible) {
-            // Calculate average satisfaction
-            const avgSatisfaction = gs.households.length > 0 
-                ? gs.households.reduce((sum, h) => sum + h.satisfaction, 0) / gs.households.length
-                : 0;
-            
-            const statsText = [
-                `Time: ${Math.floor(gs.time)}h (${gs.getSolarIntensity().toFixed(2)}x Sun)`,
-                `Money: $${gs.money.toFixed(0)}`,
-                `Solar: ${gs.solarPanels.length} (${gs.energy.generation.toFixed(1)} kW)`,
-                `Batteries: ${gs.batteries.length} (${gs.energy.storage.toFixed(1)} kWh)`,
-                `Houses: ${gs.households.length} (-${gs.energy.consumption.toFixed(1)} kW)`,
-                `Avg Satisfaction: ${(avgSatisfaction * 100).toFixed(0)}%`,
-                `Surplus: ${gs.energy.surplus > 0 ? '+' : ''}${gs.energy.surplus.toFixed(1)} kW`
-            ];
-            
-            this.ctx.fillStyle = Theme.colors.text;
-            this.ctx.font = Theme.font(12); // Smaller font to fit
-            this.ctx.textAlign = 'left';
-            statsText.forEach((text, index) => {
-                this.ctx.fillText(text, statsPanel.x + 10, statsPanel.y + 40 + index * 20);
-            });
-        }
-        
-        // Update goal panel
-        const goalPanel = this.goalPanelRef || this.uiElements[7];
-        if (goalPanel && gs.getCurrentGoal) {
-            const currentGoal = gs.getCurrentGoal();
-            const progress = gs.getGoalProgress();
-            
-            if (currentGoal) {
-                this.ctx.fillStyle = Theme.colors.textBright;
-                this.ctx.font = Theme.font(14);
-                this.ctx.textAlign = 'left';
-                this.ctx.fillText(currentGoal.description, goalPanel.x + 10, goalPanel.y + 35);
-                
-                this.ctx.font = Theme.font(12);
-                
-                // Show detailed breakdown for multi-type goals (Goal 3)
-                if (progress.detailed) {
-                    const d = progress.detailed;
-                    let detailText;
-                    if (d.corporate && d.business) {
-                        // New Goal 3 format: corporate_business
-                        detailText = `Corporate: ${d.corporate.current}/${d.corporate.target}  |  Business: ${d.business.current}/${d.business.target}`;
-                    } else {
-                        // Legacy 'all' type format
-                        detailText = `Cabins: ${d.cabin.current}/${d.cabin.target}  |  Families: ${d.family.current}/${d.family.target}  |  Business: ${d.business.current}/${d.business.target}`;
-                    }
-                    this.ctx.fillText(detailText, goalPanel.x + 10, goalPanel.y + 55);
-                } else {
-                    const progressText = `Progress: ${progress.current}/${progress.target} (${progress.percentage.toFixed(0)}%)`;
-                    this.ctx.fillText(progressText, goalPanel.x + 10, goalPanel.y + 55);
-                }
-                
-                // Draw progress bar
-                const barX = goalPanel.x + 10;
-                const barY = goalPanel.y + 70;
-                const barWidth = goalPanel.width - 20;
-                const barHeight = 6;
-                
-                this.ctx.fillStyle = Theme.colors.panelBgAlt;
-                this.ctx.fillRect(barX, barY, barWidth, barHeight);
-                
-                this.ctx.fillStyle = Theme.colors.green;
-                this.ctx.fillRect(barX, barY, (barWidth * Math.min(progress.percentage, 100) / 100), barHeight);
-            } else if (gs.gameWon) {
-                this.ctx.fillStyle = Theme.colors.green;
-                this.ctx.font = Theme.font(18);
-                this.ctx.textAlign = 'center';
-                this.ctx.fillText('ALL GOALS COMPLETED!', goalPanel.x + goalPanel.width / 2, goalPanel.y + 45);
-            }
-        }
-        
-    },
-    
-    renderLoadingScreen() {
-        this.ctx.fillStyle = '#2b2b2b';
-        this.ctx.font = '24px monospace';
-        this.ctx.textAlign = 'center';
-        this.ctx.fillText('Loading Game State...', this.width / 2, this.height / 2);
-    },
-    
-    renderPlacementPreview() {
-        this.ctx.save();
-        this.ctx.globalAlpha = 0.6; // Semi-transparent
-        
-        // Use the snapped coordinates
-        const x = this.placementX;
-        const y = this.placementY;
-        
-        // Determine sprite type and size based on item type
-        let type = 'solar_panel';
-        let w = 60, h = 40;
-        
-        if (this.placementItem.type === 'battery') {
-            type = 'battery';
-            w = 40; h = 60;
-        } else if (this.placementItem.type === 'household') {
-            type = 'cabin';
-            w = 50; h = 40;
-        }
-        
-        // Use sprite manager to draw the preview
-        this.spriteManager.drawProceduralSprite(this.ctx, type, x, y, w, h);
-        
-        // Draw validity indicator
-        this.ctx.strokeStyle = this.placementValid ? '#00ff00' : '#ff0000';
-        this.ctx.lineWidth = 2;
-        this.ctx.strokeRect(x, y, w, h);
-        
-        // Draw cost
-        this.ctx.fillStyle = this.placementValid ? '#000000' : '#ff0000';
-        this.ctx.font = '12px monospace';
-        this.ctx.fillText(`-$${this.placementItem.cost}`, x + w/2, y - 10);
-        
-        this.ctx.restore();
-    },
-    
-    renderSelectionUI() {
-        // Draw selection panel
-        const panelX = 900;
-        const panelY = 520;
-        const panelWidth = 280;
-        const panelHeight = 200;
-        
-        // Panel background (dark like stats panel)
-        this.ctx.fillStyle = Theme.colors.panelBg;
-        this.ctx.strokeStyle = Theme.colors.greenFaint;
-        this.ctx.lineWidth = 3;
-        this.ctx.fillRect(panelX, panelY, panelWidth, panelHeight);
-        this.ctx.strokeRect(panelX, panelY, panelWidth, panelHeight);
-        
-        // Title with instance ID
-        this.ctx.fillStyle = Theme.colors.text;
-        this.ctx.font = Theme.font(14);
-        this.ctx.textAlign = 'left';
-        const instanceId = this.selectedEntity.id || 'unknown';
-        this.ctx.fillText(`Selected: ${instanceId}`, panelX + 10, panelY + 20);
-        
-        // Check for active events affecting this entity (use raw activeEvents for full data)
-        const rawActiveEvents = this.gameState.eventSystem ? this.gameState.eventSystem.activeEvents : [];
-        const entityEvents = rawActiveEvents.filter(event => {
-            // Check if event targets this specific entity by any ID field
-            if (event.targetId === this.selectedEntity.id) return true;
-            if (event.affectedEquipment === this.selectedEntity.id) return true;
-            if (event.affectedHousehold === this.selectedEntity.id) return true;
-            return false;
-        });
-        
-        // Draw event status tag if any
-        let yOffset = 40;
-        if (entityEvents.length > 0) {
-            entityEvents.forEach(event => {
-                // Draw tag background
-                const tagColor = event.severity === 'high' ? Theme.colors.red : event.severity === 'medium' ? Theme.colors.amber : Theme.colors.cyan;
-                this.ctx.fillStyle = tagColor;
-                this.ctx.font = Theme.font(10);
-                const tagText = event.name || 'Event Active';
-                const tagWidth = this.ctx.measureText(tagText).width + 10;
-                this.ctx.fillRect(panelX + 10, panelY + yOffset - 10, tagWidth, 16);
-                
-                // Draw tag text
-                this.ctx.fillStyle = Theme.colors.textBright;
-                this.ctx.font = Theme.font(10);
-                this.ctx.fillText(tagText, panelX + 15, panelY + yOffset);
-                yOffset += 20;
-            });
-        }
-        
-        // Entity info
-        this.ctx.fillStyle = Theme.colors.text;
-        this.ctx.font = Theme.font(12);
-        
-        // Tier info
-        const currentTier = this.selectedEntity.tier || 'tier1';
-        const tierDisplay = currentTier.replace('tier', 'Tier ');
-        this.ctx.fillText(`Tier: ${tierDisplay}`, panelX + 10, panelY + yOffset);
-        yOffset += 16;
-        
-        // Determine which stats are affected by events
-        const affectedStats = new Set();
-        entityEvents.forEach(event => {
-            // Check event effects to determine which stats are affected
-            if (event.effects) {
-                if (event.effects.efficiency !== undefined) affectedStats.add('efficiency');
-                if (event.effects.charge !== undefined) affectedStats.add('charge');
-                if (event.effects.satisfaction !== undefined) affectedStats.add('satisfaction');
-                if (event.effects.baseLoad !== undefined) affectedStats.add('baseLoad');
-            }
-            // Also check by event type/name for common events
-            const eventName = (event.name || '').toLowerCase();
-            if (eventName.includes('panel') || eventName.includes('solar') || eventName.includes('degradation')) {
-                affectedStats.add('efficiency');
-            }
-            if (eventName.includes('battery') || eventName.includes('discharge') || eventName.includes('malfunction')) {
-                affectedStats.add('efficiency');
-                affectedStats.add('charge');
-            }
-            if (eventName.includes('demand') || eventName.includes('surge') || eventName.includes('household')) {
-                affectedStats.add('baseLoad');
-                affectedStats.add('satisfaction');
-            }
-        });
-        
-        const normalColor = Theme.colors.text;
-        const affectedColor = Theme.colors.red;  // Red for affected stats
-        
-        switch (this.selectedEntityType) {
-            case 'solar':
-                this.ctx.fillStyle = normalColor;
-                this.ctx.fillText(`Capacity: ${this.selectedEntity.capacity.toFixed(1)} kW`, panelX + 10, panelY + yOffset);
-                yOffset += 16;
-                this.ctx.fillStyle = affectedStats.has('efficiency') ? affectedColor : normalColor;
-                this.ctx.fillText(`Efficiency: ${(this.selectedEntity.efficiency * 100).toFixed(0)}%`, panelX + 10, panelY + yOffset);
-                break;
-            case 'battery':
-                this.ctx.fillStyle = normalColor;
-                this.ctx.fillText(`Capacity: ${this.selectedEntity.capacity.toFixed(1)} kWh`, panelX + 10, panelY + yOffset);
-                yOffset += 16;
-                this.ctx.fillStyle = affectedStats.has('charge') ? affectedColor : normalColor;
-                this.ctx.fillText(`Charge: ${this.selectedEntity.charge.toFixed(1)} kWh`, panelX + 10, panelY + yOffset);
-                yOffset += 16;
-                this.ctx.fillStyle = affectedStats.has('efficiency') ? affectedColor : normalColor;
-                this.ctx.fillText(`Efficiency: ${(this.selectedEntity.efficiency * 100).toFixed(0)}%`, panelX + 10, panelY + yOffset);
-                break;
-            case 'household':
-                this.ctx.fillStyle = affectedStats.has('baseLoad') ? affectedColor : normalColor;
-                this.ctx.fillText(`Base Load: ${this.selectedEntity.baseLoad.toFixed(1)} kW`, panelX + 10, panelY + yOffset);
-                yOffset += 16;
-                this.ctx.fillStyle = affectedStats.has('satisfaction') ? affectedColor : normalColor;
-                this.ctx.fillText(`Satisfaction: ${(this.selectedEntity.satisfaction * 100).toFixed(0)}%`, panelX + 10, panelY + yOffset);
-                break;
-        }
-        
-        // Draw buttons
-        yOffset += 25;
-        
-        // Calculate upgrade cost for display
-        const tierOrder = ['tier1', 'tier2', 'tier3', 'tier4'];
-        const equipmentCosts = {
-            solar: { tier1: 500, tier2: 925, tier3: 1390, tier4: 2500 },
-            battery: { tier1: 400, tier2: 740, tier3: 1480, tier4: 3000 }
-        };
-        const currentTierIndex = tierOrder.indexOf(currentTier);
-        const isMaxTier = currentTierIndex >= tierOrder.length - 1;
-        
-        // Upgrade button (if applicable)
-        if (this.selectedEntityType !== 'household') {
-            const costs = equipmentCosts[this.selectedEntityType];
-            let upgradeCost = 0;
-            let canAfford = false;
-            let buttonText = 'MAX TIER';
-            
-            if (!isMaxTier && costs) {
-                const nextTier = tierOrder[currentTierIndex + 1];
-                upgradeCost = costs[nextTier] - costs[currentTier];
-                canAfford = this.gameState.money >= upgradeCost;
-                // Special label for tier4 upgrades
-                if (nextTier === 'tier4') {
-                    buttonText = `ELITE $${upgradeCost}`;
-                } else {
-                    buttonText = `Upgrade $${upgradeCost}`;
-                }
-            }
-            
-            const upgradeBtn = {
-                x: panelX + 10,
-                y: panelY + yOffset,
-                width: 120,
-                height: 35
-            };
-            
-            const mouseOver = this.mouseX >= upgradeBtn.x && this.mouseX <= upgradeBtn.x + upgradeBtn.width &&
-                             this.mouseY >= upgradeBtn.y && this.mouseY <= upgradeBtn.y + upgradeBtn.height;
-            
-            // Gray out if can't afford or max tier
-            if (isMaxTier) {
-                this.ctx.fillStyle = Theme.colors.textDim;
-            } else if (!canAfford) {
-                this.ctx.fillStyle = Theme.colors.panelBgAlt;
-            } else {
-                this.ctx.fillStyle = mouseOver ? Theme.colors.greenDark : Theme.colors.green;
-            }
-            
-            this.ctx.fillRect(upgradeBtn.x, upgradeBtn.y, upgradeBtn.width, upgradeBtn.height);
-            this.ctx.strokeStyle = isMaxTier || !canAfford ? Theme.colors.textDim : Theme.colors.greenDim;
-            this.ctx.lineWidth = 2;
-            this.ctx.strokeRect(upgradeBtn.x, upgradeBtn.y, upgradeBtn.width, upgradeBtn.height);
-            
-            this.ctx.fillStyle = isMaxTier || !canAfford ? Theme.colors.textDim : Theme.colors.textBright;
-            this.ctx.font = Theme.font(11);
-            this.ctx.textAlign = 'center';
-            this.ctx.fillText(buttonText, upgradeBtn.x + upgradeBtn.width / 2, upgradeBtn.y + 22);
-            
-            // Store button for click detection (only if can afford and not max tier)
-            this.upgradeButton = (canAfford && !isMaxTier) ? upgradeBtn : null;
-        } else {
-            this.upgradeButton = null;
-        }
-        
-        // Delete button
-        const deleteBtn = {
-            x: panelX + 150,
-            y: panelY + yOffset,
-            width: 120,
-            height: 35
-        };
-        
-        const mouseOverDelete = this.mouseX >= deleteBtn.x && this.mouseX <= deleteBtn.x + deleteBtn.width &&
-                               this.mouseY >= deleteBtn.y && this.mouseY <= deleteBtn.y + deleteBtn.height;
-        
-        this.ctx.fillStyle = mouseOverDelete ? Theme.rgba(Theme.colors.red, 0.8) : Theme.colors.red;
-        this.ctx.fillRect(deleteBtn.x, deleteBtn.y, deleteBtn.width, deleteBtn.height);
-        this.ctx.strokeStyle = Theme.colors.red;
-        this.ctx.lineWidth = 2;
-        this.ctx.strokeRect(deleteBtn.x, deleteBtn.y, deleteBtn.width, deleteBtn.height);
-        
-        this.ctx.fillStyle = Theme.colors.textBright;
-        this.ctx.font = Theme.font(12);
-        this.ctx.textAlign = 'center';
-        this.ctx.fillText('Refund 50%', deleteBtn.x + deleteBtn.width / 2, deleteBtn.y + 22);
-        
-        // Store button for click detection
-        this.deleteButton = deleteBtn;
-        
-        // NOTE: Entity highlight is now rendered in world space by renderEntityHighlight()
-        // which is called during the world rendering phase (before UI).
-    },
-    
-    renderVictoryOverlay() {
-        if (!this.victoryOverlay) return;
-        
-        // Semi-transparent dark overlay
-        this.ctx.fillStyle = Theme.colors.backdrops;
-        this.ctx.fillRect(0, 0, this.width, this.height);
-        
-        // Victory banner (centered, gold border)
-        const bannerX = 150;
-        const bannerY = 150;
-        const bannerW = 900;
-        const bannerH = 500;
-        
-        // Banner background
-        this.ctx.fillStyle = Theme.colors.panelBg;
-        this.ctx.fillRect(bannerX, bannerY, bannerW, bannerH);
-        
-        // Gold border
-        this.ctx.strokeStyle = Theme.colors.gold;
-        this.ctx.lineWidth = 6;
-        this.ctx.strokeRect(bannerX, bannerY, bannerW, bannerH);
-        
-        // "CONGRATULATIONS!" header
-        this.ctx.fillStyle = Theme.colors.gold;
-        this.ctx.font = Theme.font(48);
-        this.ctx.textAlign = 'center';
-        this.ctx.fillText('CONGRATULATIONS!', this.width / 2, bannerY + 80);
-        
-        // Subtitle
-        this.ctx.fillStyle = Theme.colors.textBright;
-        this.ctx.font = Theme.font(24);
-        this.ctx.fillText("You've completed all goals and mastered the microgrid!", this.width / 2, bannerY + 130);
-        
-        // Fun fact header
-        this.ctx.fillStyle = Theme.colors.green;
-        this.ctx.font = Theme.font(20);
-        this.ctx.fillText('Did You Know?', this.width / 2, bannerY + 200);
-        
-        // Fun fact text (word-wrapped)
-        this.ctx.fillStyle = Theme.colors.text;
-        this.ctx.font = Theme.font(16);
-        this.wrapText(this.selectedFunFact, this.width / 2, bannerY + 240, bannerW - 80, 24);
-        
-        // "Start New Game?" button
-        const btnX = this.width / 2 - 120;
-        const btnY = bannerY + 380;
-        const btnW = 240;
-        const btnH = 50;
-        
-        // Store button bounds for click detection
-        this.victoryButton = { x: btnX, y: btnY, width: btnW, height: btnH };
-        
-        // Button hover effect
-        const isHovered = this.mouseX >= btnX && this.mouseX <= btnX + btnW &&
-                          this.mouseY >= btnY && this.mouseY <= btnY + btnH;
-        
-        this.ctx.fillStyle = isHovered ? Theme.colors.greenDark : Theme.colors.green;
-        this.ctx.fillRect(btnX, btnY, btnW, btnH);
-        this.ctx.strokeStyle = Theme.colors.greenDim;
-        this.ctx.lineWidth = 3;
-        this.ctx.strokeRect(btnX, btnY, btnW, btnH);
-        
-        this.ctx.fillStyle = Theme.colors.textBright;
-        this.ctx.font = Theme.font(20);
-        this.ctx.textAlign = 'center';
-        this.ctx.fillText('Start New Game?', this.width / 2, btnY + 16);
-    },
-    
-    renderHelpPanel() {
-        // Semi-transparent dark overlay
-        this.ctx.fillStyle = Theme.colors.backdrops;
-        this.ctx.fillRect(0, 0, this.width, this.height);
-
-        // Compact help panel (centered)
-        const panelW = 660;
-        const panelH = 420;
-        const panelX = (this.width - panelW) / 2;
-        const panelY = 100;
-
-        // Panel background
-        this.ctx.fillStyle = Theme.colors.panelBg;
-        this.ctx.fillRect(panelX, panelY, panelW, panelH);
-        this.ctx.strokeStyle = Theme.colors.purple;
-        this.ctx.lineWidth = 3;
-        this.ctx.strokeRect(panelX, panelY, panelW, panelH);
-
-        // Title
-        this.ctx.fillStyle = Theme.colors.text;
-        this.ctx.font = Theme.font(16);
-        this.ctx.textAlign = 'center';
-        this.ctx.fillText('GAME HELP', panelX + panelW / 2, panelY + 26);
-
-        // Two-column block layout
-        const colX = [panelX + 20, panelX + panelW / 2 + 8];
-        const colW = panelW / 2 - 28;
-        let yPos = [];
-        const blockH = 20;
-        const gap = 14;
-
-        // ---------- Block renderer ----------
-        const block = (x, y, w, title, lines, color) => {
-            const h = blockH + lines.length * 16 + 10;
-            // Rounded block background
-            this.ctx.fillStyle = Theme.rgba(Theme.colors.panelBgAlt, 0.9);
-            this.ctx.fillRect(x, y, w, h);
-            this.ctx.strokeStyle = Theme.colors.greenFaint;
-            this.ctx.lineWidth = 1.5;
-            this.ctx.strokeRect(x, y, w, h);
-            // Title bar
-            this.ctx.fillStyle = Theme.rgba(color, 0.25);
-            this.ctx.fillRect(x, y, w, blockH);
-            this.ctx.strokeStyle = color;
-            this.ctx.strokeRect(x, y, w, blockH);
-            // Title text
-            this.ctx.fillStyle = color;
-            this.ctx.font = Theme.font(11);
-            this.ctx.textAlign = 'left';
-            this.ctx.textBaseline = 'middle';
-            this.ctx.fillText(title, x + 8, y + blockH / 2);
-            // Body lines
-            this.ctx.fillStyle = Theme.colors.text;
-            this.ctx.font = Theme.font(10);
-            lines.forEach((line, i) => {
-                this.ctx.fillText(line, x + 8, y + blockH + 10 + i * 16);
-            });
-            return y + h + gap;
-        };
-
-        // ---------- LEFT COLUMN ----------
-        let y = panelY + 44;
-
-        y = block(colX[0], y, colW, 'HOW TO PLAY', [
-            'Buy power + buildings, keep homes happy.',
-            'Meet each goal to progress and win.'
-        ], Theme.colors.purple);
-
-        y = block(colX[0], y, colW, 'CONTROLS', [
-            'Click SHOP tab to buy equipment.',
-            'Click the grid to place it.',
-            'Click equipment to select / upgrade / delete.'
-        ], Theme.colors.cyan);
-
-        y = block(colX[0], y, colW, 'ENERGY', [
-            'Solar: power by day.',
-            'Battery: stores for night.',
-            'Weather + time affect solar output.'
-        ], Theme.colors.green);
-
-        y = block(colX[0], y, colW, 'BUILDINGS', [
-            'Cabin $8+bonus / Family $16+bonus.',
-            'Business $30 / Corporate $30-75 (grows).',
-            'Bonus needs 70%+ satisfaction.'
-        ], Theme.colors.amber);
-
-        // ---------- RIGHT COLUMN ----------
-        let y2 = panelY + 44;
-
-        y2 = block(colX[1], y2, colW, 'RESEARCH', [
-            'Earn RP from satisfied homes (70%+ = 1, 85%+ = 2).',
-            'Unlock tech in 3 branches: Solar, Storage, Buildings.',
-            'Research gates higher tiers before you can buy them.',
-            'Higher tiers = more capacity + special abilities.'
-        ], Theme.colors.gold);
-
-        y2 = block(colX[1], y2, colW, 'CRISIS EVENTS', [
-            'Equipment Failure - gear malfunctions.',
-            'Weather Storms - solar output drops.',
-            'Demand Spike - homes use more.',
-            'Battery Issue - loses charge.',
-            'Household Event - varies by home.',
-            'Maintenance - temporary boost.',
-            'Grid Bonus - free money/energy.'
-        ], Theme.colors.red);
-
-        // Close button (X) at top-right
-        const closeBtnX = panelX + panelW - 40;
-        const closeBtnY = panelY + 8;
-        const closeBtnSize = 30;
-        this.helpCloseButton = { x: closeBtnX, y: closeBtnY, width: closeBtnSize, height: closeBtnSize };
-        const isHovered = this.mouseX >= closeBtnX && this.mouseX <= closeBtnX + closeBtnSize &&
-                          this.mouseY >= closeBtnY && this.mouseY <= closeBtnY + closeBtnSize;
-        this.ctx.fillStyle = isHovered ? Theme.rgba(Theme.colors.red, 0.8) : Theme.colors.red;
-        this.ctx.fillRect(closeBtnX, closeBtnY, closeBtnSize, closeBtnSize);
-        this.ctx.fillStyle = Theme.colors.textBright;
-        this.ctx.font = Theme.font(16);
-        this.ctx.textAlign = 'center';
-        this.ctx.fillText('X', closeBtnX + closeBtnSize / 2, closeBtnY + 9);
-    },
-    
-    // Helper for word-wrapping text (used by victory overlay)
-    wrapText(text, x, y, maxWidth, lineHeight) {
-        if (!text) return;
-        const words = text.split(' ');
-        let line = '';
-        let currentY = y;
-        
-        this.ctx.textAlign = 'center';
-        
-        for (let word of words) {
-            const testLine = line + word + ' ';
-            const metrics = this.ctx.measureText(testLine);
-            
-            if (metrics.width > maxWidth && line !== '') {
-                this.ctx.fillText(line.trim(), x, currentY);
-                line = word + ' ';
-                currentY += lineHeight;
-            } else {
-                line = testLine;
-            }
-        }
-        this.ctx.fillText(line.trim(), x, currentY);
-    }
+const Store = {
+    get(key) { try { return JSON.parse(localStorage.getItem(key)); } catch (e) { return null; } },
+    set(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); return true; } catch (e) { return false; } }
 };
 
-// Initialize game when page loads
-window.addEventListener('DOMContentLoaded', () => {
-    Game.init();
-}); 
+const Game = {
+    settings: Object.assign({ view: 'kid', units: 'c', quality: 'auto', sound: true }, Store.get(SETTINGS_KEY) || {}),
+    mode: 'title',
+    speed: 1,
+    lastSpeed: 1,
+    selected: null,
+    hover: null,
+    studio: { month: 0, hour: 12 },
+    estimates: new Map(),       // spot id → yearly yield of its default design
+    yieldRange: [800, 1800],
+    session: 0,
 
-// Export Game to window so other modules can access it (e.g., visualRenderer for placement)
+    init() {
+        this.sound = new Sound();
+        this.sound.on = this.settings.sound;
+        this.sim = this.demoSim('pr');
+        try { this.world = new World($('view'), this.sim, this.startLevel()); } catch (e) {
+            console.error(e);
+            new UI(this).fail('This needs WebGL 2, which your browser or graphics driver has switched off. A current version of Chrome, Edge, Firefox or Safari should run it.');
+            return;
+        }
+        this.ui = new UI(this);
+        this.world.onLightning = () => { if (this.mode === 'play') this.sound.thunder(); };
+        this.reduced = matchMedia('(prefers-reduced-motion: reduce)');
+        this.input();
+        this.ui.showView();
+        this.toTitle(true);
+        this.last = performance.now();
+        this.slow = 0;
+        requestAnimationFrame(t => this.frame(t));
+    },
+
+    startLevel() {
+        const q = this.settings.quality;
+        return q === 'auto' ? 2 : Number(q);
+    },
+
+    set(key, value) {
+        this.settings[key] = value;
+        Store.set(SETTINGS_KEY, this.settings);
+        if (key === 'view') this.ui.showView();
+        if (key === 'sound') { this.sound.start(); this.sound.setOn(value); }
+        if (key === 'quality') { this.world.level = this.startLevel(); this.world.applyQuality(); this.timing = null; }
+    },
+
+    // ---- starting and saving -------------------------------------------------------------
+
+    demoSim(siteId) {
+        const sim = new Sim({ siteId, sandbox: true, seed: 11 });
+        sim.plans[0] = { kind: 'normal', outage: null, vpp: null, days: 0 };
+        sim.beginDay();
+        const t = sim.town, add = (id, extra) => sim.buildArray(id, Object.assign(t.defaultDesign(t.byId[id]), extra));
+        ['g00', 'g10', 'g20', 'g30', 'g40', 'g01', 'g11', 'g21', 'g31', 'g41'].forEach(id => add(id));
+        ['g02', 'g12', 'g22', 'g32', 'g42', 'g52'].forEach(id => add(id, { mount: 'tracker' }));
+        const eq = t.equatorAz;
+        [`h1.${eq}`, `h3.${eq}`, `h4.${eq}`, `cafe.${eq}`, 'school.flat', 'market.flat', 'clinic.flat', 'ev.flat', 'h2.270'].forEach(id => add(id));
+        sim.buildBattery('p1', 'container'); sim.buildBattery('p2', 'container'); sim.buildBattery('p3', 'cabinet');
+        sim.advance(8);
+        return sim;
+    },
+
+    demo(siteId) { this.useSim(this.demoSim(siteId)); this.ui.layout(); },
+
+    useSim(sim) {
+        this.sim = sim;
+        this.session++;
+        this.estimates.clear();
+        this.totals = null;
+        this.forecastKey = null;
+        this.forecastLine = null;
+        this.selected = null;
+        this.hover = null;
+        this.world.sunOverride = null;
+        this.world.setSim(sim);
+        this.world.camera.goal = Object.assign({}, this.world.camera.home);
+        this.world.overlays = [];
+    },
+
+    toTitle(first) {
+        if (this.mode === 'play') this.save();
+        this.mode = 'title';
+        this.ui.panel = null;
+        this.speed = 1;
+        if (!first) this.demo(this.sim.siteId);
+        this.ui.clearDialogs();
+        this.ui.drawLabels([]);
+        this.ui.title();
+    },
+
+    start(siteId, sandbox) {
+        const sim = new Sim({ siteId, sandbox });
+        sim.advance(6.75);
+        this.play(sim);
+        this.save();
+        if (sandbox) this.ui.toast({ icon: 'build', text: 'Sandbox: spend freely. Try a storm when you are ready.', hold: 7 }); else this.ui.welcome();
+    },
+
+    resume() {
+        const sim = this.load();
+        if (!sim) { this.ui.toast({ icon: 'wrench', text: 'That save could not be opened.' }); return; }
+        this.play(sim);
+    },
+
+    play(sim) {
+        this.sound.start();
+        this.useSim(sim);
+        this.mode = 'play';
+        this.speed = 1;
+        sim.on((type, data) => this.onEvent(type, data));
+        this.world.camera.spin = 0;
+        this.ui.showHud();
+        this.ui.tick();
+        this.world.camera.goal = Object.assign({}, this.world.camera.home);
+    },
+
+    // The raw save, or null if it is missing or damaged.
+    peek() {
+        const d = Store.get(SAVE_KEY);
+        return d && d.version === SAVE_VERSION && SITES[d.siteId] && Array.isArray(d.arrays) ? d : null;
+    },
+
+    load() {
+        try {
+            const sim = Sim.restore(this.peek());
+            if (sim && Number.isFinite(sim.money) && sim.buildings.length === BUILDINGS.length) return sim;
+        } catch (e) { console.warn('Save could not be read', e); }
+        return null;
+    },
+
+    save() { if (this.mode === 'play') Store.set(SAVE_KEY, this.sim); },
+
+    // ---- the loop --------------------------------------------------------------------------
+
+    get running() { return this.speed > 0 && !(this.ui && (this.ui.busy || this.ui.panel === 'sun')); },
+
+    frame(now) {
+        requestAnimationFrame(t => this.frame(t));
+        const gap = (now - this.last) / 1000, dt = Math.min(0.1, Math.max(0, gap));
+        this.last = now;
+        try { this.update(dt, now); } catch (e) {
+            // One bad frame should not freeze the town.
+            if (!this.lastError || this.lastError !== e.message) { this.lastError = e.message; console.error(e); }
+        }
+        this.tune(gap);
+    },
+
+    update(dt, now) {
+        const sim = this.sim, w = this.world, title = this.mode === 'title';
+        if (this.running) {
+            const night = sim.hour > 22 || sim.hour < 5;
+            sim.advance(dt * HOURS_PER_SECOND * this.speed * (night ? (title ? 4 : 2) : 1));
+        }
+        w.camera.spin = title && !this.reduced.matches ? 0.035 : 0;
+        this.keys(dt);
+        w.render(dt, this.running);
+        this.estimateSome();
+        if (title) return;
+        this.ui.drawLabels(this.labels());
+        if (now - this.slow > 180) {
+            this.slow = now;
+            this.ui.tick();
+            this.sound.ambience({ wind: sim.now.wind, rain: w.rain, sunAlt: w.sun.alt, kw: sim.now.solar + sim.now.load, storm: sim.plan.kind === 'storm' && w.rain > 0.5, running: this.running });
+        }
+    },
+
+    // Drop picture quality on machines that cannot keep up.
+    tune(gap) {
+        if (this.settings.quality !== 'auto' || document.hidden || gap > 0.5) return;
+        const t = this.timing || (this.timing = { n: -20, sum: 0 }); // skip the first frames
+        t.n++;
+        if (t.n <= 0) return;
+        t.sum += gap;
+        if (t.n < 50) return;
+        if (t.sum / t.n > 1 / 34 && this.world.level > 0) { this.world.level--; this.world.applyQuality(); t.n = -20; } else t.n = 0;
+        t.sum = 0;
+    },
+
+    // ---- yield estimates ---------------------------------------------------------------------
+
+    // Everything that changes the shade on a spot. When it has not changed, neither has the yield.
+    shadeKey(spot) {
+        const s = this.sim;
+        let k = s.trees.map(t => t.trim ? 1 : 0).join('');
+        if (spot.kind === 'ground') s.arrays.forEach(a => {
+            const p = s.town.byId[a.spot];
+            if (p !== spot && p.kind === 'ground' && Math.abs(p.x - spot.x) < 25 && Math.abs(p.z - spot.z) < 25) k += `${a.spot}${a.design.mount}${a.design.tilt}${a.design.az}`;
+        });
+        return k;
+    },
+
+    // Work through a few milliseconds of estimates per frame.
+    estimateSome() {
+        if (this.mode === 'title') return;
+        const until = performance.now() + 5, sim = this.sim, rows = (sun, id) => sim.groundRows(sun, id);
+        const rev = sim.sceneRev;
+        if (this.estimated === `${this.session}:${rev}`) return;
+        let left = false;
+        for (const spot of sim.town.spots) {
+            if (spot.kind === 'pad' || sim.occupant(spot.id)) continue;
+            const old = this.estimates.get(spot.id), key = this.shadeKey(spot);
+            if (old && old.key === key) continue;
+            if (performance.now() > until) { left = true; break; }
+            const e = sim.yields.estimate(sim.town, sim.shade, spot, sim.town.defaultDesign(spot), rows, 4);
+            e.key = key;
+            this.estimates.set(spot.id, e);
+            this.overlayStale = true;
+        }
+        for (const a of sim.arrays) {
+            const spot = sim.town.byId[a.spot], key = this.shadeKey(spot);
+            if (a.key === key && a.expected) continue;
+            if (performance.now() > until) { left = true; break; }
+            const e = sim.yields.estimate(sim.town, sim.shade, spot, a.design, rows, 2);
+            Object.assign(a, { key, access: e.access, expected: e.kwh, profile: e.profile });
+            this.forecastKey = null;
+        }
+        if (this.overlayStale) {
+            const v = [...this.estimates.values()].map(e => e.specific);
+            if (v.length) this.yieldRange = [Math.floor(Math.min(...v) / 50) * 50, Math.ceil(Math.max(...v) / 50) * 50];
+        }
+        if (!left) {
+            this.estimated = `${this.session}:${rev}`;
+            if (this.overlayStale && this.ui.panel === 'build') this.ui.refresh();
+            this.overlayStale = false;
+        }
+    },
+
+    // A spread of good open spots, so the list is not five neighbouring plots.
+    bestSpots(n) {
+        const group = { ground: 0, flat: 0, carport: 0, roof: 0 }, out = [];
+        [...this.estimates].map(([id, e]) => ({ spot: this.sim.town.byId[id], e }))
+            .filter(x => !this.sim.occupant(x.spot.id))
+            .sort((a, b) => (b.e.cost <= this.sim.money) - (a.e.cost <= this.sim.money) || b.e.specific - a.e.specific)
+            .forEach(x => { if (group[x.spot.kind]++ < 2 && out.length < n) out.push(x); });
+        return out;
+    },
+
+    // The forecast line on the day chart: this month's average output, hour by hour.
+    forecast() {
+        const s = this.sim, key = `${this.session}:${s.sceneRev}:${s.month}`;
+        if (this.forecastKey === key) return this.forecastLine;
+        // While new arrays are still being worked out, keep showing the last full forecast.
+        if (s.arrays.some(a => !a.profile)) return this.forecastLine;
+        this.forecastLine = s.arrays.length ? Array.from({ length: 24 }, (_, h) => s.arrays.reduce((t, a) => t + a.profile[s.month][h], 0)) : null;
+        this.forecastKey = key;
+        return this.forecastLine;
+    },
+
+    designFor(spot) {
+        const d = this.ui.build.design;
+        return spot.kind === 'ground' ? Object.assign({}, d) : Object.assign(this.sim.town.defaultDesign(spot), { module: d.module, optimizers: d.optimizers, ratio: d.ratio });
+    },
+
+    // Totals for the selected spots with the chosen design.
+    designTotal() {
+        const sim = this.sim, ids = this.ui.build.sel, key = `${this.session}:${sim.sceneRev}:${ids}:${JSON.stringify(this.ui.build.design)}`;
+        if (this.totals && this.totals.key === key) return this.totals;
+        const spots = ids.map(id => sim.town.byId[id]);
+        const rows = (sun, id) => {
+            const track = Solar.trackerAngle(sun, GCR), list = sim.groundRows(sun, id);
+            spots.forEach(s => { if (s.kind === 'ground' && s.id !== id) list.push(...sim.town.tables(s, this.designFor(s), track)); });
+            return list;
+        };
+        const t = { key, kw: 0, kwh: 0, cost: 0, access: 0 };
+        spots.forEach(s => {
+            const e = sim.yields.estimate(sim.town, sim.shade, s, this.designFor(s), rows, spots.length > 3 ? 6 : 4);
+            t.kw += e.kw; t.kwh += e.kwh; t.cost += e.cost; t.access += e.access * e.kw;
+        });
+        t.access /= t.kw || 1;
+        t.specific = t.kwh / (t.kw || 1);
+        this.totals = t;
+        return t;
+    },
+
+    // ---- player actions --------------------------------------------------------------------------
+
+    setSpeed(v) {
+        if (v) this.lastSpeed = v;
+        this.speed = v;
+        this.sound.start();
+        this.ui.showSpeed();
+    },
+
+    selectSpot(id, focus) {
+        const spot = this.sim.town.byId[id], b = this.ui.build, taken = this.sim.occupant(id);
+        if (taken) { this.select({ type: taken.kwh ? 'battery' : 'array', id: taken.id }); return; }
+        this.sound.play('tap');
+        const ground = spot.kind === 'ground';
+        const joined = ground && !focus && b.sel.length && this.sim.town.byId[b.sel[0]].kind === 'ground';
+        if (b.sel.includes(id)) b.sel = b.sel.filter(x => x !== id);
+        else b.sel = joined ? b.sel.concat(id) : [id];
+        if (focus) this.world.camera.focus(spot.x, spot.z, Math.min(85, this.world.camera.goal.dist));
+        this.ui.refresh();
+    },
+
+    buildSelection() {
+        const b = this.ui.build, ids = b.sel.slice();
+        let kw = 0, n = 0;
+        for (const id of ids) {
+            const r = this.sim.buildArray(id, this.designFor(this.sim.town.byId[id]));
+            if (!r.ok) { this.ui.toast({ icon: 'coin', text: r.why, bad: true }); break; }
+            kw += r.array.kw; n++;
+        }
+        if (n) {
+            this.sound.play('build');
+            this.ui.toast({ icon: 'panel', text: `${fmt.n(kw, 1)} kW of solar built${this.sim.arrays.length === n ? '. Your first panels!' : '.'}` });
+        }
+        b.sel = [];
+        this.ui.refresh();
+        this.save();
+    },
+
+    placeBattery(id) {
+        const type = this.ui.build.battery, r = this.sim.buildBattery(id, type);
+        if (r.ok) { this.sound.play('build'); this.ui.toast({ icon: 'battery', text: `${BATTERIES[type].name} is online.` }); this.save(); } else { this.sound.play('no'); this.ui.toast({ icon: 'coin', text: r.why, bad: true }); }
+        this.ui.refresh();
+    },
+
+    connect(id) {
+        const r = this.sim.connect(id), name = BUILDINGS.find(b => b.id === id).name;
+        if (r.ok) { this.sound.play('coin'); this.ui.toast({ icon: 'plug', text: `${name} has joined.` }); this.save(); } else { this.sound.play('no'); this.ui.toast({ icon: 'coin', text: r.why, bad: true }); }
+        this.ui.refresh();
+    },
+
+    repair(id) {
+        const r = this.sim.repair(id);
+        if (r.ok) { this.sound.play('card'); this.ui.dropToast('fault'); this.ui.toast({ icon: 'wrench', text: 'Inverter fixed.' }); } else { this.sound.play('no'); this.ui.toast({ icon: 'coin', text: r.why, bad: true }); }
+        this.ui.refresh();
+    },
+
+    removeItem(id) {
+        const x = this.sim.arrays.concat(this.sim.batteries).find(y => y.id === id);
+        if (!x) return;
+        // Same-day changes are free. After that, ask twice, since most of the cost is lost.
+        if (x.built !== this.sim.day && this.ui.armed !== id) {
+            this.ui.armed = id;
+            const b = $('sell');
+            if (b) { b.classList.add('bad'); b.textContent = `Lose ${fmt.money(x.cost - this.sim.salvageValue(x))}? Tap again`; }
+            return;
+        }
+        this.ui.armed = null;
+        const back = this.sim.remove(id);
+        this.sound.play('tap');
+        this.ui.toast({ icon: 'trash', text: `Removed. ${fmt.money(back)} returned.` });
+        this.ui.close();
+        this.save();
+    },
+
+    select(s) {
+        this.sound.play('tap');
+        if (this.selected && s && this.selected.type === s.type && this.selected.id === s.id && this.ui.panel === 'inspect') { this.ui.close(); return; }
+        this.selected = s;
+        this.ui.open('inspect');
+    },
+
+    stormReady() {
+        const sim = this.sim;
+        if (sim.strategy !== 'backup') sim.autoRestore = sim.strategy;
+        sim.strategy = 'backup';
+        this.ui.toast({ icon: 'battery', text: 'Batteries are filling up and will hold.' });
+        this.ui.refresh();
+    },
+
+    // Sandbox events, on demand.
+    scenario(kind) {
+        const sim = this.sim, day = sim.day + 1;
+        if (kind === 'storm') { if (!sim.stormDays.includes(day)) sim.stormDays.push(day); delete sim.plans[day]; sim.planFor(day); this.ui.stormBriefing(sim.planFor(day)); return; }
+        sim.plans[day] = { kind, outage: null, vpp: null, days: kind === 'dust' ? 3 : 8 };
+        this.ui.toast({ icon: kind === 'dust' ? 'wave' : 'thermo', text: `${kind === 'dust' ? 'A dust storm' : 'A heat wave'} arrives tomorrow.` });
+    },
+
+    cheat() {
+        this.sim.money += 50000;
+        this.sim.addCharge(this.sim.batteryCapacity);
+        this.sound.play('coin');
+        this.ui.toast({ icon: 'coin', text: '$50,000 and full batteries. Nobody saw that.' });
+    },
+
+    // ---- things that happen ---------------------------------------------------------------------
+
+    onEvent(type, d) {
+        const ui = this.ui, sim = this.sim;
+        const handlers = {
+            day: () => {
+                const { plan, next } = d;
+                ui.dropToast('vpp');
+                if (plan.vpp && sim.batteries.length) ui.toast({
+                    key: 'vpp', icon: 'hands', hold: true, text: ui.pro ? `Demand response, ${plan.vpp.start}:00 to ${plan.vpp.end}:00, at $${plan.vpp.price}/kWh.` : 'The big grid needs help this evening! Share your battery for a reward?',
+                    actions: [['Help', () => sim.answerVpp(true), true], ['No', () => sim.answerVpp(false)]]
+                });
+                if (plan.kind === 'heat') ui.toast({ icon: 'thermo', text: ui.pro ? 'Heat wave: cooling load up, module output down.' : 'Heat wave! Fans are on and the panels get sleepy.', hold: 8 });
+                if (plan.kind === 'dust') ui.toast({ icon: 'wave', text: 'A dust storm is due this afternoon.', hold: 8 });
+                if (next.outage) ui.stormBriefing(next);
+                this.save();
+            },
+            monthEnd: () => {
+                ui.popMoney(d.month.net);
+                if (d.month.net > 0) this.sound.play('coin');
+                if (sim.history.length === 1) ui.toast({ icon: 'report', text: 'Your first month is in. See how it went.', actions: [['Report', () => ui.open('report'), true]], hold: 12 });
+                if (ui.panel && ui.panel !== 'sun' && ui.panel !== 'menu' && ui.panel !== 'guide') setTimeout(() => ui.refresh(), 0);
+            },
+            fault: () => {
+                const spot = sim.town.byId[d.array.spot];
+                this.sound.play('no');
+                ui.toast({ key: 'fault', icon: 'wrench', bad: true, hold: 25, text: `Inverter fault: ${spot.name}.`, actions: [[`Fix ${fmt.money(COSTS.repair)}`, () => this.repair(d.array.id), true]] });
+            },
+            dusty: () => ui.toast({ icon: 'wave', hold: 15, text: 'Dust has settled on every panel.', actions: [[`Wash ${fmt.money(sim.washCost())}`, () => { const r = sim.wash(); ui.toast({ icon: 'drop', text: r.ok ? 'Panels are sparkling clean.' : r.why, bad: !r.ok }); ui.refresh(); }, true]] }),
+            outageStart: () => {
+                this.sound.play('down');
+                ui.dropToast('vpp');
+                if (this.speed > 3) this.setSpeed(3);
+                ui.toast({ key: 'outage', icon: 'bolt', bad: true, hold: 14, text: sim.batteries.length ? 'The grid is down. You are running alone.' : 'The grid is down, and there is no battery to take over.', actions: sim.batteries.length ? [['Save power', () => { sim.saver = true; ui.toast({ icon: 'leaf', text: 'Everyone is cutting back.' }); ui.refresh(); }, true]] : [] });
+                ui.refresh();
+            },
+            outageEnd: () => {
+                this.sound.play('up');
+                ui.dropToast('outage');
+                const n = d.dark.length;
+                ui.toast({ icon: 'plug', hold: 9, text: n ? `The grid is back. ${n} building${n === 1 ? '' : 's'} lost power for a while.` : 'The grid is back. Nobody lost power!' });
+                if (sim.autoRestore) { sim.strategy = sim.autoRestore; sim.autoRestore = null; }
+                ui.refresh();
+            },
+            stormRetry: () => ui.stormFailed(d.hours),
+            mission: () => {
+                this.sound.play('win');
+                ui.missionDone(d.done, d.next, d.reward);
+                this.save();
+            },
+            badge: () => ui.toast({ icon: BADGES[d.id].icon, text: `<b>Badge: ${BADGES[d.id].title}</b><br>${BADGES[d.id].text}`, hold: 7 }),
+            card: () => {
+                ui.fresh.add(d.id);
+                this.sound.play('card');
+            },
+            scene: () => { this.world.sceneChanged(); this.totals = null; }
+        };
+        if (handlers[type]) handlers[type]();
+    },
+
+    // ---- what the 3D view highlights --------------------------------------------------------------
+
+    ramp(t) {
+        const stops = [[75, 42, 122], [180, 58, 119], [240, 129, 60], [255, 226, 90]];
+        const x = clamp01(t) * 3, i = Math.min(2, Math.floor(x)), f = x - i;
+        return stops[i].map((v, k) => (v + (stops[i + 1][k] - v) * f) / 255);
+    },
+
+    updateOverlay() {
+        const w = this.world, sim = this.sim, ui = this.ui, out = [];
+        if (!w || !ui) return;
+        const tool = ui.panel === 'build' ? ui.build.tool : null;
+        const hover = this.hover && this.hover.type === 'spot' ? this.hover.id : null;
+        const near = (r, up) => Object.assign({}, r, { c: Vec.add(r.c, r.n, up) });
+        if (tool === 'solar') {
+            const [lo, hi] = this.yieldRange, sel = ui.build.sel;
+            const sun = Solar.sunPosition(sim.site, sim.doy, sim.hour), track = Solar.trackerAngle(sun, GCR);
+            sim.town.spots.forEach(s => {
+                if (s.kind === 'pad' || sim.occupant(s.id)) return;
+                const e = this.estimates.get(s.id);
+                if (sel.includes(s.id)) {
+                    if (s.kind === 'ground') out.push({ rect: w.spotRect(s), color: [1, 0.76, 0.2], alpha: 0.35 });
+                    sim.town.tables(s, this.designFor(s), track).forEach(t => out.push({ rect: near(t, 0.06), color: [0.25, 0.62, 1], alpha: 0.85, pulse: true }));
+                } else if (e) out.push({ rect: w.spotRect(s), color: this.ramp((e.specific - lo) / (hi - lo || 1)), alpha: s.id === hover ? 0.95 : sel.length ? 0.38 : 0.7 });
+            });
+        }
+        if (tool === 'battery') sim.town.spots.forEach(s => {
+            if (s.kind === 'pad' && !sim.occupant(s.id)) out.push({ rect: w.spotRect(s), color: [0.15, 0.85, 0.75], alpha: s.id === hover ? 0.95 : 0.6, pulse: true });
+        });
+        const ring = (b, color, alpha, pulse) => out.push({ rect: { c: [b.x, 0.16, b.z], u: [1, 0, 0], v: [0, 0, -1], n: [0, 1, 0], hu: b.w / 2 + 2, hv: b.d / 2 + 2 }, color, alpha, pulse });
+        if (tool === 'connect') BUILDINGS.forEach((b, i) => { if (!sim.buildings[i].connected) ring(b, [1, 0.76, 0.2], 0.55, true); });
+        const mark = (s, alpha) => {
+            if (s.type === 'building') ring(BUILDINGS.find(b => b.id === s.id), [1, 0.76, 0.2], alpha);
+            else if (s.type === 'array' || s.type === 'battery') {
+                const x = sim.arrays.concat(sim.batteries).find(y => y.id === s.id);
+                if (x) out.push({ rect: near(w.spotRect(sim.town.byId[x.spot]), s.type === 'battery' ? 0.02 : 0.05), color: [1, 0.76, 0.2], alpha: alpha * 0.6 });
+            }
+        };
+        if (this.selected) mark(this.selected, 0.8);
+        if (this.hover && this.hover.type !== 'spot') mark(this.hover, 0.4);
+        w.overlays = out;
+    },
+
+    labels() {
+        const sim = this.sim, ui = this.ui, out = [];
+        const tool = ui.panel === 'build' ? ui.build.tool : null;
+        const above = b => [b.x, b.h + (b.roof === 'ew' || b.roof === 'ns' ? 4 : 2.6), b.z];
+        const outage = !sim.now.gridUp;
+        BUILDINGS.forEach((b, i) => {
+            const s = sim.buildings[i];
+            if (outage && s.connected && !s.powered) out.push({ at: above(b), text: 'No power', cls: 'alert' });
+            else if (tool === 'connect' && !s.connected) out.push({ at: above(b), text: ui.narrow ? fmt.money(b.connect) : `${b.name}, ${fmt.money(b.connect)}`, cls: 'sum' });
+        });
+        sim.arrays.forEach(a => { if (a.fault) { const p = sim.town.byId[a.spot]; out.push({ at: [p.x, (p.y || 0) + 4, p.z], text: 'Inverter fault', cls: 'alert' }); } });
+        const h = this.hover;
+        if (h && !tool) {
+            if (h.type === 'building') { const i = BUILDINGS.findIndex(b => b.id === h.id), s = sim.buildings[i]; if (!(outage && s.connected && !s.powered)) out.push({ at: above(BUILDINGS[i]), text: `${BUILDINGS[i].name}${s.connected ? ', ' + fmt.kw(s.kw) : ''}` }); }
+            if (h.type === 'array') { const a = sim.arrays.find(x => x.id === h.id); if (a && !a.fault) { const p = sim.town.byId[a.spot]; out.push({ at: [p.x, (p.y || 0) + 3.4, p.z], text: `Solar, ${fmt.kw(a.live ? a.live.ac : 0)}` }); } }
+            if (h.type === 'battery') { const x = sim.batteries.find(y => y.id === h.id); if (x) { const p = sim.town.byId[x.spot]; out.push({ at: [p.x, 4, p.z], text: `Battery, ${fmt.pct(sim.now.soc)}` }); } }
+        }
+        if (h && h.type === 'spot' && tool === 'solar') {
+            const e = this.estimates.get(h.id), p = sim.town.byId[h.id];
+            if (e && !ui.build.sel.includes(h.id)) out.push({ at: [p.x, (p.y || 0) + 3, p.z], text: ui.pro ? `${fmt.n(e.specific)} kWh/kW, ${fmt.n(e.kw, 1)} kW` : `${p.name}, sunny score ${fmt.n(Math.min(1, e.specific / this.yieldRange[1]) * 10, 1)}` });
+        }
+        return out;
+    },
+
+    // ---- input ---------------------------------------------------------------------------------------
+
+    // What is under the pointer, given the open tool.
+    target(x, y) {
+        const sim = this.sim, tool = this.ui.panel === 'build' ? this.ui.build.tool : null;
+        const free = s => !sim.occupant(s.id);
+        const spots = sim.town.spots.filter(s => tool === 'solar' ? s.kind !== 'pad' : tool === 'battery' ? s.kind === 'pad' : !free(s));
+        const hit = this.world.pick(x, y, spots, !tool);
+        if (!hit) return null;
+        if (hit.type === 'spot') {
+            const o = sim.occupant(hit.id);
+            return o ? { type: o.kwh ? 'battery' : 'array', id: o.id } : hit;
+        }
+        if (hit.type === 'building' && tool === 'solar') {
+            // A wall was tapped: take that building's sunniest open roof.
+            const roofs = sim.town.spots.filter(s => s.building === hit.id && free(s) && this.estimates.has(s.id));
+            roofs.sort((a, b) => this.estimates.get(b.id).specific - this.estimates.get(a.id).specific);
+            if (roofs.length) return { type: 'spot', id: roofs[0].id };
+        }
+        return hit;
+    },
+
+    click(x, y) {
+        const t = this.target(x, y), tool = this.ui.panel === 'build' ? this.ui.build.tool : null;
+        if (!t) { if (this.ui.panel === 'inspect') this.ui.close(); return; }
+        if (t.type === 'spot') { if (tool === 'battery') this.placeBattery(t.id); else this.selectSpot(t.id); return; }
+        this.select(t);
+    },
+
+    homeView() { this.world.camera.goal = Object.assign({}, this.world.camera.home); },
+
+    input() {
+        const el = $('view'), fingers = new Map();
+        let moved = 0, button = 0, pinch = null;
+        const measure = () => {
+            const [a, b] = [...fingers.values()];
+            return { d: Math.hypot(a.x - b.x, a.y - b.y), a: Math.atan2(b.y - a.y, b.x - a.x), x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        };
+        el.addEventListener('pointerdown', e => {
+            this.sound.start();
+            if (this.mode !== 'play') return;
+            el.focus({ preventScroll: true });
+            try { el.setPointerCapture(e.pointerId); } catch (err) { /* pointer already gone */ }
+            if (!fingers.size) { moved = 0; button = e.button; }
+            fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+            if (fingers.size === 2) { pinch = measure(); moved = 99; }
+        });
+        el.addEventListener('pointermove', e => {
+            if (this.mode !== 'play') return;
+            const cam = this.world.camera, p = fingers.get(e.pointerId);
+            if (!p) { if (e.pointerType === 'mouse') this.hoverAt(e.clientX, e.clientY); return; }
+            const dx = e.clientX - p.x, dy = e.clientY - p.y;
+            if (fingers.size === 1) {
+                moved += Math.hypot(dx, dy);
+                if (moved < 7) return;
+                p.x = e.clientX; p.y = e.clientY;
+                el.classList.add('grabbing');
+                if (button === 2 || button === 1 || e.shiftKey || e.ctrlKey) { cam.goal.yaw -= dx * 0.006; cam.goal.pitch += dy * 0.005; } else cam.pan(dx, dy, innerHeight);
+                cam.clamp();
+            } else if (fingers.size === 2 && pinch) {
+                p.x = e.clientX; p.y = e.clientY;
+                const m = measure();
+                let turn = m.a - pinch.a;
+                if (turn > Math.PI) turn -= 2 * Math.PI; else if (turn < -Math.PI) turn += 2 * Math.PI;
+                cam.goal.dist *= Math.max(0.8, Math.min(1.25, pinch.d / Math.max(20, m.d)));
+                cam.goal.yaw += turn;
+                cam.goal.yaw -= (m.x - pinch.x) * 0.002;
+                cam.goal.pitch += (m.y - pinch.y) * 0.004;
+                cam.clamp();
+                pinch = m;
+            }
+        });
+        const up = e => {
+            const had = fingers.delete(e.pointerId);
+            el.classList.remove('grabbing');
+            if (fingers.size < 2) pinch = null;
+            if (!had || fingers.size || this.mode !== 'play') return;
+            if (e.type === 'pointerup' && moved < 7 && button === 0) this.click(e.clientX, e.clientY);
+        };
+        el.addEventListener('pointerup', up);
+        el.addEventListener('pointercancel', up);
+        el.addEventListener('pointerleave', () => { if (this.hover) { this.hover = null; this.updateOverlay(); } });
+        el.addEventListener('contextmenu', e => e.preventDefault());
+        el.addEventListener('wheel', e => {
+            e.preventDefault();
+            if (this.mode !== 'play') return;
+            const k = e.deltaMode === 1 ? 24 : 1;
+            this.world.camera.goal.dist *= Math.exp(Math.max(-120, Math.min(120, e.deltaY * k)) * 0.0014);
+            this.world.camera.clamp();
+        }, { passive: false });
+        el.addEventListener('webglcontextlost', e => { e.preventDefault(); });
+        el.addEventListener('webglcontextrestored', () => {
+            const cam = this.world.camera, thunder = this.world.onLightning;
+            this.world = new World(el, this.sim, this.world.level);
+            this.world.camera = cam; this.world.onLightning = thunder;
+            this.updateOverlay();
+        });
+
+        this.down = new Set();
+        let typed = '';
+        window.addEventListener('keydown', e => {
+            if (this.mode !== 'play' || this.ui.busy || e.ctrlKey || e.metaKey || e.altKey) return;
+            const k = e.key.toLowerCase(), tag = e.target.tagName;
+            if (tag === 'INPUT' && e.target.type === 'range' && k.startsWith('arrow')) return;
+            if (k === ' ' && (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SUMMARY')) return;
+            typed = (typed + k).slice(-3);
+            if (typed === 'mmm') { typed = ''; this.cheat(); return; }
+            const go = {
+                ' ': () => this.setSpeed(this.speed ? 0 : this.lastSpeed), 1: () => this.setSpeed(1), 2: () => this.setSpeed(3), 3: () => this.setSpeed(8),
+                b: () => this.ui.toggle('build'), c: () => this.ui.toggle('control'), r: () => this.ui.toggle('report'), h: () => this.homeView(),
+                escape: () => { if (this.ui.build.sel.length) { this.ui.build.sel = []; this.ui.refresh(); } else this.ui.close(); }
+            }[k];
+            if (go) { if (!e.repeat) go(); e.preventDefault(); } else if (/^arrow|^[qe]$/.test(k)) { this.down.add(k); e.preventDefault(); }
+        });
+        window.addEventListener('keyup', e => this.down.delete(e.key.toLowerCase()));
+        window.addEventListener('blur', () => this.down.clear());
+        document.addEventListener('visibilitychange', () => { if (document.hidden) { this.save(); if (this.sound.ctx) this.sound.ctx.suspend().catch(() => {}); } else if (this.sound.ctx) this.sound.ctx.resume().catch(() => {}); });
+        window.addEventListener('pagehide', () => this.save());
+    },
+
+    keys(dt) {
+        if (!this.down || !this.down.size) return;
+        const c = this.world.camera, d = k => (this.down.has(k) ? 1 : 0), px = 520 * dt;
+        c.goal.yaw += (d('e') - d('q')) * dt * 1.6;
+        const x = d('arrowleft') - d('arrowright'), y = d('arrowup') - d('arrowdown');
+        if (x || y) c.pan(x * px, y * px, innerHeight);
+    },
+
+    hoverAt(x, y) {
+        const now = performance.now();
+        if (now - (this.hoverTime || 0) < 40) return;
+        this.hoverTime = now;
+        const t = this.target(x, y), same = JSON.stringify(t) === JSON.stringify(this.hover);
+        if (same) return;
+        this.hover = t;
+        $('view').classList.toggle('pointing', !!t);
+        this.updateOverlay();
+    },
+
+    updateGhost() { this.updateOverlay(); }
+};
+
 window.Game = Game;
+Game.init();
