@@ -55,7 +55,7 @@ Files marked "no" must stay free of DOM code: `tests/load.js` runs them in Node.
 - **Time.** One game day is one month. A day has 288 five-minute steps, and money and energy are scaled by 30.4 at settlement. `Sim.advance(hours)` runs at most one day per call, so loop over days to skip further.
 - **Axes.** World +x is east, +y up, +z south. Azimuth is clockwise from north.
 - **Hemisphere.** Use `town.equatorAz`, never a hard-coded south.
-- **Shade is cached.** Anything that casts shade must change the shade revision, or estimates go stale.
+- **Yield estimates are cached** by `Game.shadeKey(spot)` and redone when `sim.sceneRev` changes. Anything new that casts shade must feed into both, or estimates go stale.
 - **Two voices.** User-facing text has a kid and a pro version. Add both.
 - **Dialogs queue.** `Game.running` is false while one is open. Use `ui.dialog()`, not `alert`.
 - **Storage may throw.** Go through `Store` in `js/main.js`, never `localStorage` directly.
